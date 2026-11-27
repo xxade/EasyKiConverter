@@ -517,8 +517,8 @@ double AltiumSchLibWriter::normalizeFiniteAngle(double angle, double fallback, c
 void AltiumSchLibWriter::addOwnerParams(QMap<QString, QString>& params, int ownerPartId) {
     params["ISNOTACCESIBLE"] = "T";
     addContentIndex(params);
-    // 当前每个符号只有一个显示模式；真实 SchLib 样本使用从 1 开始的显示模式编号。
-    params["OWNERPARTDISPLAYMODE"] = "1";
+    // Altium 样本中的图元不携带 OWNERPARTDISPLAYMODE；写入该参数会把图元
+    // 限定到不存在的显示模式而导致不可见。
     params["OWNERPARTID"] = QString::number(normalizeOwnerPartId(ownerPartId, QStringLiteral("图元")));
 }
 

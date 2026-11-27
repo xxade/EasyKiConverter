@@ -10,6 +10,54 @@
 
 namespace EasyKiConverter {
 
+namespace {
+
+/**
+ * @brief 将封装图元整体按 Y 轴镜像，并归零三维模型的 Z 偏移。
+ * @details EasyEDA 封装画布是俯视且 Y 轴向下，而 Altium PCB 俯视坐标系 Y 轴向上。
+ *          若不做镜像，导出的封装相对 3D 模型呈镜像（焊盘排布上下颠倒）。
+ *          EasyEDA 的 STEP 模型自身以放置平面为原点编写（穿孔件几何延伸到板下方），
+ *          Altium 的 Model3D DZ 应保持 0，EasyEDA 的 z 属性偏移只用于 KiCad/WRL 补偿。
+ * @param component 待转换的 Altium 封装组件。
+ */
+void mirrorPrimitivesForAltium(AltiumPcbComponent& component) {
+    for (auto& pad : component.pads) {
+        pad.locationY = -pad.locationY;
+        pad.rotation = -pad.rotation;
+    }
+    for (auto& track : component.tracks) {
+        track.startY = -track.startY;
+        track.endY = -track.endY;
+    }
+    for (auto& arc : component.arcs) {
+        arc.centerY = -arc.centerY;
+        // Y 镜像会反转弧线扫掠方向：交换并以负值映射起止角。
+        const double startAngle = -arc.endAngle;
+        const double endAngle = -arc.startAngle;
+        arc.startAngle = startAngle;
+        arc.endAngle = endAngle;
+    }
+    for (auto& fill : component.fills) {
+        fill.corner1Y = -fill.corner1Y;
+        fill.corner2Y = -fill.corner2Y;
+    }
+    for (auto& region : component.regions) {
+        for (QPointF& vertex : region.vertices)
+            vertex = QPointF(vertex.x(), -vertex.y());
+    }
+    for (auto& text : component.texts) {
+        text.locationY = -text.locationY;
+        text.rotation = -text.rotation;
+    }
+    for (auto& model : component.models) {
+        // 模型放置原点按 Y 镜像；模型内部几何保持 STEP 原始坐标。
+        model.y = -model.y;
+        model.dz = 0.0;
+    }
+}
+
+}  // namespace
+
 /**
  * @brief 导出单个封装
  * @param footprint 待导出的封装 IR。
@@ -187,6 +235,9 @@ AltiumPcbComponent ExporterAltiumFootprint::convertFootprint(const IR::Footprint
         model.stepData = stepData;
         component.models.append(model);
     }
+
+    // EasyEDA 封装为俯视且 Y 轴向下；Altium 俯视坐标系 Y 轴向上，图元需整体按 Y 镜像。
+    mirrorPrimitivesForAltium(component);
 
     // 封装图元和 3D 模型必须经过同一原点平移，避免焊盘与模型错位。
     centerComponent(component);
