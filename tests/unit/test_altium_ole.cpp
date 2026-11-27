@@ -576,7 +576,7 @@ private slots:
         QCOMPARE(positionedTexts.first().orientation, 0);
         QCOMPARE(positionedTexts.first().locationX, AltiumCoord::mmToRaw(1.0));
         QCOMPARE(positionedTexts.first().locationY, AltiumCoord::mmToRaw(2.0));
-        QVERIFY(!AltiumSymbolPinConverter::convert(positionedPin).showDesignator);
+        QVERIFY(AltiumSymbolPinConverter::convert(positionedPin).showDesignator);
 
         // fallbackPin：测试用引脚数据。
         IR::SymbolPinIR fallbackPin = positionedPin;
@@ -594,7 +594,7 @@ private slots:
         QCOMPARE(fallbackTexts.first().orientation, 0);
         QCOMPARE(fallbackTexts.first().locationX, AltiumCoord::mmToRaw(-4.0));
         QCOMPARE(fallbackTexts.first().locationY, AltiumCoord::mmToRaw(5.0));
-        QVERIFY(!AltiumSymbolPinConverter::convert(fallbackPin).showDesignator);
+        QVERIFY(AltiumSymbolPinConverter::convert(fallbackPin).showDesignator);
 
         // exportedSymbol：测试用符号数据。
         IR::SymbolComponentIR exportedSymbol;
@@ -612,22 +612,9 @@ private slots:
         // symbolData：测试使用的文本或数据内容。
         QByteArray symbolData;
         QVERIFY(readCfbStream(libraryPath, QStringLiteral("HORIZONTAL_PIN_NUMBERS/Data"), symbolData));
-        for (const QByteArray& designator : {QByteArrayLiteral("1"), QByteArrayLiteral("2")}) {
-            // textOffset：测试使用的文本或数据内容。
-            const int textOffset = symbolData.indexOf("Text=" + designator);
-            QVERIFY(textOffset > 0);
-            // textRecordOffset：测试使用的文本或数据内容。
-            const int textRecordOffset = symbolData.lastIndexOf("|RECORD=4|", textOffset);
-            QVERIFY(textRecordOffset >= 0);
-            // nextRecordOffset：下一个记录偏移量。
-            const int nextRecordOffset = symbolData.indexOf("|RECORD=", textOffset);
-            QVERIFY(nextRecordOffset > textOffset);
-            // textRecord：测试使用的文本或数据内容。
-            const QByteArray textRecord = symbolData.mid(textRecordOffset, nextRecordOffset - textRecordOffset);
-            QVERIFY(!textRecord.contains("Orientation=1"));
-            QVERIFY(!textRecord.contains("Orientation=2"));
-            QVERIFY(!textRecord.contains("Orientation=3"));
-        }
+        // 编号已并入引脚记录（conglomerate 位 0x10），不再产生独立的编号文本记录。
+        QVERIFY(!symbolData.contains("Text=1|"));
+        QVERIFY(!symbolData.contains("Text=2|"));
         QVERIFY(!symbolData.contains("ShowDesignator=T"));
     }
 
@@ -1042,7 +1029,6 @@ private slots:
         invalidPartCount.textFrames.append(invalidFontSizeTextFrame);
         QVERIFY(writer.write({invalidPartCount}, outputPath));
         QVERIFY(writer.diagnostics().join('\n').contains(QStringLiteral("partCount 无效")));
-        QVERIFY(writer.diagnostics().join('\n').contains(QStringLiteral("引脚 OWNERPARTID=0 无效")));
         QVERIFY(writer.diagnostics().join('\n').contains(QStringLiteral("图元 OWNERPARTID=0 无效")));
         QVERIFY(writer.diagnostics().join('\n').contains(QStringLiteral("文本字体大小无效")));
         QVERIFY(writer.diagnostics().join('\n').contains(QStringLiteral("文本框字体大小无效")));
@@ -1193,7 +1179,10 @@ private slots:
         QVERIFY(invalidWeightOk);
         QCOMPARE(invalidOwnerRecords.size(), invalidHeaderWeight);
         for (const auto& record : invalidOwnerRecords) {
-            if (record.recordType == 2 || record.recordType == 9)
+            // 引脚 OWNERPARTID=0 现在是有效的 Part Zero 归属。
+            if (record.recordType == 2)
+                QCOMPARE(record.ownerPartId, 0);
+            if (record.recordType == 9)
                 QCOMPARE(record.ownerPartId, 1);
             if (record.recordType == 4 && record.parameters.value(QStringLiteral("Text")) == "invalid font size")
                 QCOMPARE(record.parameters.value(QStringLiteral("TextAnchor")), QStringLiteral("middle"));
@@ -1969,7 +1958,8 @@ private slots:
         QVERIFY(schData.contains("LibReference=C2040"));
         QVERIFY(schData.contains("RECORD=14"));
         QVERIFY(!schData.contains("|IndexInSheet=0|"));
-        QVERIFY(schData.contains("OWNERPARTDISPLAYMODE=1"));
+        // 图元记录不再携带 OWNERPARTDISPLAYMODE（写入不存在的显示模式会使图元不可见）。
+        QVERIFY(!schData.contains("OWNERPARTDISPLAYMODE"));
         QVERIFY(schData.contains("LineStyleExt=1"));
         QVERIFY(schData.contains("RECORD=10"));
         QVERIFY(schData.contains("CornerXRadius=1"));
@@ -4137,8 +4127,22 @@ private slots:
         // symbolData：测试使用的文本或数据内容。
         QByteArray symbolData;
         QVERIFY(readCfbStream(schPath, QStringLiteral("MULTIPART/Data"), symbolData));
-        // pinOffset：测试用引脚数据。
-        const int pinOffset = 4 + static_cast<int>(readU32(symbolData, 0) & 0x00FFFFFFU);
+        // pinOffset：第一个二进制引脚记录的偏移（图形先写入，需扫描记录流）。
+        int pinOffset = -1;
+        for (int offset = 0; offset + 13 <= symbolData.size();) {
+            // payloadSize：测试使用的数量或索引值。
+            const int payloadSize = static_cast<int>(readU32(symbolData, offset) & 0x00FFFFFFU);
+            // nextOffset：下一个测试偏移量。
+            const int nextOffset = offset + 4 + payloadSize;
+            if (payloadSize < 9 || nextOffset > symbolData.size())
+                break;
+            if (readU32(symbolData, offset + 4) == 2) {
+                pinOffset = offset;
+                break;
+            }
+            offset = nextOffset;
+        }
+        QVERIFY(pinOffset >= 0);
         QCOMPARE(readU32(symbolData, pinOffset + 4), quint32(2));
         QCOMPARE(readU16(symbolData, pinOffset + 9), quint16(2));
         QCOMPARE(static_cast<uint8_t>(symbolData.at(pinOffset + 15)), static_cast<uint8_t>(5));
@@ -4155,7 +4159,8 @@ private slots:
                 orderedPinOwners.append(readU16(symbolData, offset + 9));
             offset = nextOffset;
         }
-        QCOMPARE(orderedPinOwners, QList<quint16>({quint16(2), quint16(0xFFFF), quint16(1)}));
+        // 公共引脚（OWNERPARTID=-1）写入 0（Part Zero，始终可见）；其余部件归属保留原值。
+        QCOMPARE(orderedPinOwners, QList<quint16>({quint16(2), quint16(0), quint16(1)}));
         QVERIFY(symbolData.contains("OWNERPARTID=2"));
         QVERIFY(symbolData.contains("OWNERPARTID=-1"));
         QVERIFY(symbolData.contains("IndexInSheet=1"));
@@ -4228,12 +4233,14 @@ private slots:
         bool sawPartPin = false;
         for (const auto& record : multipartRecords) {
             if (record.recordType == 2) {
-                QCOMPARE(record.ownerPartDisplayMode, 1);
-                sawCommonPin |= record.ownerPartId == -1;
+                // 二进制引脚记录显示模式编号为 0；公共引脚归属写 0（Part Zero）。
+                QCOMPARE(record.ownerPartDisplayMode, 0);
+                sawCommonPin |= record.ownerPartId == 0;
                 sawPartPin |= record.ownerPartId == 1 || record.ownerPartId == 2;
             } else if (record.hasParameters && (record.recordType == 14 || record.recordType == 4) &&
                        record.ownerPartId == -1) {
-                QCOMPARE(record.ownerPartDisplayMode, 1);
+                // 图元记录不再携带 OWNERPARTDISPLAYMODE。
+                QCOMPARE(record.ownerPartDisplayMode, -1);
                 sawCommonRectangle |= record.recordType == 14;
                 sawCommonText |= record.recordType == 4;
             }
@@ -4499,7 +4506,9 @@ private slots:
         QVERIFY2(invalidTextAnchorExporter.diagnostics().join('\n').contains(
                      QStringLiteral("符号 INVALID_TEXT_ANCHOR 文本图元 0 的对齐锚点无效")),
                  qPrintable(invalidTextAnchorExporter.diagnostics().join('\n')));
-        QVERIFY(invalidTextAnchorExporter.diagnostics().join('\n').contains(
+        // 引脚名称/编号文本已并入引脚记录，名称锚点不再参与文本排布，
+        // 无效的引脚名称文本锚点不再产生诊断。
+        QVERIFY(!invalidTextAnchorExporter.diagnostics().join('\n').contains(
             QStringLiteral("符号 INVALID_TEXT_ANCHOR 引脚 7 名称文本 的对齐锚点无效")));
 
         // invalidParameterFont：测试使用的元器件标识或名称。
@@ -4945,12 +4954,13 @@ private slots:
             const QString modelName = params.value(QStringLiteral("MODEL.NAME"));
             if (modelName == QStringLiteral("offset.step")) {
                 QCOMPARE(params.value(QStringLiteral("MODEL.2D.X")), expectedMil(5.0));
-                QCOMPARE(params.value(QStringLiteral("MODEL.2D.Y")), expectedMil(7.0));
-                QCOMPARE(params.value(QStringLiteral("MODEL.3D.DZ")), expectedMil(9.0));
+                // 封装图元按 Y 镜像以匹配 3D 模型朝向；3D 模型 DZ 固定为 0。
+                QCOMPARE(params.value(QStringLiteral("MODEL.2D.Y")), expectedMil(-7.0));
+                QCOMPARE(params.value(QStringLiteral("MODEL.3D.DZ")), expectedMil(0.0));
             } else if (modelName == QStringLiteral("second.step")) {
                 QCOMPARE(params.value(QStringLiteral("MODEL.2D.X")), expectedMil(11.0));
-                QCOMPARE(params.value(QStringLiteral("MODEL.2D.Y")), expectedMil(13.0));
-                QCOMPARE(params.value(QStringLiteral("MODEL.3D.DZ")), expectedMil(15.0));
+                QCOMPARE(params.value(QStringLiteral("MODEL.2D.Y")), expectedMil(-13.0));
+                QCOMPARE(params.value(QStringLiteral("MODEL.3D.DZ")), expectedMil(0.0));
             } else {
                 QFAIL("unexpected 3D model name");
             }
@@ -5340,11 +5350,13 @@ private slots:
         QVERIFY(readCfbStream(path, QStringLiteral("CONTENT_INDEX/Data"), data));
         QVERIFY(!data.contains("IndexInSheet=0"));
         QVERIFY(data.contains("RECORD=14"));
-        QVERIFY(data.contains("IndexInSheet=1"));
+        // 内容索引在图形与参数记录间共享：图形先写入并占用索引 1（矩形不写出索引），
+        // 部件参数从索引 2 开始编号。
+        QVERIFY(data.contains("IndexInSheet=2"));
         QVERIFY(data.contains("OWNERPARTDISPLAYMODE=1"));
         QVERIFY(data.contains("OWNERPARTID=1"));
         QVERIFY(data.contains("RECORD=41"));
-        QVERIFY(data.contains("IndexInSheet=2"));
+        QVERIFY(data.contains("IndexInSheet=3"));
         // customParameterOffset：自定义参数偏移量。
         const int customParameterOffset = data.indexOf("NAME=Custom");
         // parameterOffset：参数偏移量。
@@ -5407,7 +5419,8 @@ private slots:
                 continue;
             if (record.recordType == 14) {
                 QCOMPARE(record.ownerPartId, 1);
-                QCOMPARE(record.ownerPartDisplayMode, 1);
+                // 图元记录不再携带 OWNERPARTDISPLAYMODE。
+                QCOMPARE(record.ownerPartDisplayMode, -1);
                 foundGraphic = true;
             } else if (record.recordType == 41 &&
                        record.parameters.value(QStringLiteral("NAME")) == QStringLiteral("Custom")) {

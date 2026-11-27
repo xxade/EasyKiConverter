@@ -218,8 +218,9 @@ private slots:
         // exporter：负责生成测试输出的导出器实例。
         ExporterAltiumSymbol exporter;
         QVERIFY(exporter.exportSymbolLibrary({symbolIr}, QStringLiteral("unsupported-shape"), outputPath, false));
-        QVERIFY(exporter.diagnostics().contains(
-            QStringLiteral("符号 FIXTURE_SYMBOL 的 graphicOrder 不完整或包含无效引用，已回退到默认图元顺序")));
+        // 样式整理会移除边框图元并清空 graphicOrder（源索引已失效），
+        // 写入器静默回退到默认图元顺序（图形先写入、引脚位于上方），不再产生该诊断。
+        QVERIFY(exporter.diagnostics().isEmpty());
 
         // reader：负责回读生成内容的 reader 实例。
         AltiumSchLibReader reader;
@@ -320,7 +321,7 @@ private slots:
         QVERIFY(outputFile.open(QIODevice::ReadOnly));
         // schLibData：测试使用的文本或数据内容。
         const QByteArray schLibData = outputFile.readAll();
-        QVERIFY(schLibData.contains("RECORD=10"));  // 圆角矩形
+        QVERIFY(schLibData.contains("RECORD=14"));  // 矩形主体（无半径的 RECORD=10 在 Altium 中不可见）
         QVERIFY(schLibData.contains("RECORD=5"));  // 路径中的三次 Bézier
         QVERIFY(schLibData.contains("RECORD=6"));  // 路径中的线段
         QVERIFY(schLibData.contains("RECORD=12"));  // 原生圆弧
@@ -365,8 +366,8 @@ private slots:
         QVERIFY(records.first().hasParameters);
         QCOMPARE(records.first().parameters.value(QStringLiteral("RECORD")), QStringLiteral("1"));
         QCOMPARE(records.first().parameters.value(QStringLiteral("LibReference")), QStringLiteral("FIXTURE_SYMBOL"));
-        // foundRoundedRectangle：检测到的圆角矩形图元。
-        bool foundRoundedRectangle = false;
+        // foundRectangle：检测到的矩形主体图元。
+        bool foundRectangle = false;
         // foundBezier：检测到的贝塞尔曲线。
         bool foundBezier = false;
         // foundLine：检测到的线段图元。
@@ -396,7 +397,7 @@ private slots:
             }
             // recordType：测试使用的配置值或状态。
             const QString recordType = record.parameters.value(QStringLiteral("RECORD"));
-            foundRoundedRectangle |= recordType == QStringLiteral("10");
+            foundRectangle |= recordType == QStringLiteral("14");  // 矩形主体
             foundBezier |= recordType == QStringLiteral("5");
             foundLine |= recordType == QStringLiteral("6");
             foundArc |= recordType == QStringLiteral("12");
@@ -420,7 +421,7 @@ private slots:
                 foundJlcpcbPartClass |= name == QStringLiteral("JLCPCB Part Class") && text == QStringLiteral("Basic");
             }
         }
-        QVERIFY(foundRoundedRectangle);
+        QVERIFY(foundRectangle);
         QVERIFY(foundBezier);
         QVERIFY(foundLine);
         QVERIFY(foundArc);
@@ -477,8 +478,8 @@ private slots:
         QString actual;
         for (const auto& record : records) {
             if (record.recordType != 1 && record.recordType != 2 && record.recordType != 4 && record.recordType != 5 &&
-                record.recordType != 6 && record.recordType != 10 && record.recordType != 11 &&
-                record.recordType != 12 && record.recordType != 30) {
+                record.recordType != 6 && record.recordType != 11 && record.recordType != 12 &&
+                record.recordType != 14 && record.recordType != 30) {
                 continue;
             }
             actual += QStringLiteral("record=%1|owner=%2|display=%3|index=%4")
@@ -512,7 +513,7 @@ private slots:
                 contentIndexes.append(record.indexInSheet);
         }
         QVERIFY(hasBinaryPin);
-        QCOMPARE(contentIndexes, QList<int>({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13}));
+        QCOMPARE(contentIndexes, QList<int>({1, 2, 3, 4, 5, 6, 7, 8, 10, 11}));
     }
 
     /**
@@ -643,7 +644,8 @@ private slots:
                 ++partTwoRecordCount;
             if (!record.hasParameters && record.payload.size() >= 4 &&
                 static_cast<unsigned char>(record.payload.at(0)) == static_cast<unsigned char>(2)) {
-                QCOMPARE(record.ownerPartDisplayMode, 1);
+                // 二进制引脚记录的显示模式编号为 0（与 Altium 生成的记录一致）。
+                QCOMPARE(record.ownerPartDisplayMode, 0);
                 ++binaryPinCount;
             }
             if ((record.recordType == 10 || record.recordType == 14) && record.ownerPartId == 1)
