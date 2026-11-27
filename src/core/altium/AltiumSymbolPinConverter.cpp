@@ -181,13 +181,13 @@ AltiumSchPin AltiumSymbolPinConverter::convert(const IR::SymbolPinIR& pin) {
         static_cast<AltiumModels::PinElectricalType>(AltiumLayerMap::toAltiumElectricalType(pin.electricalType));
     altiumPin.orientation =
         static_cast<AltiumModels::PinOrientation>(AltiumLayerMap::toAltiumPinOrientation(pin.direction));
-    // EasyEDA 的 pin name 显示标志在部分库中未设置，但名称字符串本身仍是符号的一部分。
-    altiumPin.showName =
-        !pin.hasNamePosition && (pin.display.showName || pin.showName || !pin.name.trimmed().isEmpty());
-    // 编号统一由独立的水平文本记录承载，禁止 Altium 按引脚方向旋转内置 designator。
-    altiumPin.showDesignator = false;
-    altiumPin.isHidden = !altiumPin.showName && !altiumPin.showDesignator;
-    altiumPin.color = AltiumSymbolConversionUtils::toAltiumColor(QColor(Qt::black));
+    // Altium 风格符号：名称和编号都由引脚记录内置承载（conglomerate 位 0x08/0x10）。
+    altiumPin.showName = !pin.name.trimmed().isEmpty();
+    altiumPin.showDesignator = true;
+    altiumPin.isHidden = false;
+    // Altium 符号约定：引脚为纯黑色。toAltiumColor 会把黑色映射为默认深蓝，
+    // 因此这里直接写 0x000000。
+    altiumPin.color = 0x000000;
 
     if (pin.style.inverted || pin.hasDot)
         altiumPin.symbolOuterEdge = 1;

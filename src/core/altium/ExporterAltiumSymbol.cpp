@@ -7,7 +7,6 @@
 #include "AltiumSymbolParameterConverter.h"
 #include "AltiumSymbolPathConverter.h"
 #include "AltiumSymbolPinConverter.h"
-#include "AltiumSymbolPinTextConverter.h"
 #include "AltiumSymbolPrimitiveConverter.h"
 #include "utils/AltiumCoord.h"
 #include "utils/AltiumSymbolConversionUtils.h"
@@ -27,6 +26,212 @@ using AltiumSymbolConversionUtils::toAltiumColor;
 using AltiumSymbolConversionUtils::toAltiumLineStyle;
 using AltiumSymbolConversionUtils::toAltiumOrientation;
 using AltiumSymbolConversionUtils::toAltiumOwnerPartId;
+
+/**
+ * @brief 把文本折算为 Altium 短字符串要求的 Latin-1 编码。
+ * @details 常见 Unicode 变体（⁺ ⁻ − 全角符号、希腊 μ 等）折算回 ASCII/Latin-1；
+ *          其余无法编码的字符替换为 ?。
+ * @param value 原始文本。
+ * @return Latin-1 安全的文本。
+ */
+QString toAltiumLatin1(const QString& value) {
+    QString folded;
+    folded.reserve(value.size());
+    for (const QChar c : value) {
+        switch (c.unicode()) {
+            case 0x207A:
+                folded += QLatin1String("+");  // 上标加号。
+                break;
+            case 0x207B:
+                folded += QLatin1String("-");  // 上标减号。
+                break;
+            case 0x2212:
+            case 0x2013:
+            case 0x2014:
+                folded += QLatin1String("-");  // 各类长破折号 → ASCII 连字符。
+                break;
+            case 0xFF0B:
+                folded += QLatin1String("+");  // 全角加号。
+                break;
+            case 0xFF0D:
+                folded += QLatin1String("-");  // 全角减号。
+                break;
+            case 0x03BC:
+                folded += QChar(0x00B5);  // 希腊 μ → Latin-1 微符号 µ。
+                break;
+            default:
+                folded += c;
+                break;
+        }
+    }
+    return QString::fromLatin1(folded.toLatin1());
+}
+
+/**
+ * @brief 将符号整理为 Altium 原生样式。
+ * @details EasyEDA 边框矩形和独立的引脚标签文本被丢弃（边框由 Altium 通用主体替代，
+ *          名称和编号由引脚记录内置承载）；剩余内部图形统一重绘为黑色；
+ *          主体矩形按引脚主体端包围盒生成（直角、Border=Small、填充 #FFFFB0）。
+ * @param component 待整理的 Altium 符号组件。
+ */
+void applyAltiumSymbolStyle(AltiumSchComponent& component) {
+    // 多部件符号保留各自的部件轮廓图元与图元顺序，不做通用主体替换。
+    const bool singlePart = component.partCount <= 1;
+
+    int bodyMinX = INT_MAX, bodyMinY = INT_MAX, bodyMaxX = INT_MIN, bodyMaxY = INT_MIN;  // 引脚主体端包围盒。
+    for (const auto& pin : singlePart ? component.pins : QList<AltiumSchPin>()) {
+        bodyMinX = qMin(bodyMinX, pin.locationX);
+        bodyMinY = qMin(bodyMinY, pin.locationY);
+        bodyMaxX = qMax(bodyMaxX, pin.locationX);
+        bodyMaxY = qMax(bodyMaxY, pin.locationY);
+    }
+    const bool hasPins = singlePart && bodyMinX != INT_MAX;
+
+    // EasyEDA 边框矩形决定主体高度，引脚主体端包围盒决定主体宽度：
+    // 通用主体取两者的并集，恰好包住引脚主体端且高度不小于原始边框，
+    // 输出为唯一的直角矩形（RECORD=14），黑色细边框 + 填充 #FFFFB0，归属部件 1。
+    // EasyEDA 边框沿引脚主体端绘制：以引脚主体端包围盒为基准识别边框图元，
+    // 两个方向的尺寸都不小于包围盒的 0.4 倍视为边框（EasyEDA 原始边框
+    // 可能比引脚主体端窄或高，如 C456015 的圆角边框；包围盒退化时
+    // 任何足够大的矩形图元都视为边框）。
+    const auto isBorderRect = [&](int x0, int y0, int x1, int y1) {
+        if (!hasPins)
+            return false;
+        const int left = qMin(x0, x1), right = qMax(x0, x1);
+        const int bottom = qMin(y0, y1), top = qMax(y0, y1);
+        const double widthRatio = static_cast<double>(right - left) / qMax(1, bodyMaxX - bodyMinX);
+        const double heightRatio = static_cast<double>(top - bottom) / qMax(1, bodyMaxY - bodyMinY);
+        return widthRatio >= 0.4 && heightRatio >= 0.4;
+    };
+    const auto areaOf = [](int x0, int y0, int x1, int y1) { return std::abs(x1 - x0) * std::abs(y1 - y0); };
+
+    auto& rectangles = component.rectangles;
+    auto& roundRects = component.roundRectangles;
+
+    // 面积最大的边框图元（矩形或圆角矩形）作为边框尺寸来源。
+    bool hasBorder = false;  // 是否找到边框图元。
+    int borderLeft = INT_MAX, borderRight = INT_MIN;  // 边框的水平范围。
+    int borderBottom = INT_MAX, borderTop = INT_MIN;  // 边框的垂直范围。
+    int borderArea = 0;  // 当前边框候选的面积。
+    for (const auto& rect : rectangles) {
+        const int left = qMin(rect.locationX, rect.cornerX), right = qMax(rect.locationX, rect.cornerX);
+        const int bottom = qMin(rect.locationY, rect.cornerY), top = qMax(rect.locationY, rect.cornerY);
+        if (isBorderRect(rect.locationX, rect.locationY, rect.cornerX, rect.cornerY) &&
+            areaOf(left, bottom, right, top) > borderArea) {
+            borderArea = areaOf(left, bottom, right, top);
+            borderLeft = left;
+            borderRight = right;
+            borderBottom = bottom;
+            borderTop = top;
+            hasBorder = true;
+        }
+    }
+    for (const auto& rect : roundRects) {
+        const int left = qMin(rect.locationX, rect.cornerX), right = qMax(rect.locationX, rect.cornerX);
+        const int bottom = qMin(rect.locationY, rect.cornerY), top = qMax(rect.locationY, rect.cornerY);
+        if (isBorderRect(rect.locationX, rect.locationY, rect.cornerX, rect.cornerY) &&
+            areaOf(left, bottom, right, top) > borderArea) {
+            borderArea = areaOf(left, bottom, right, top);
+            borderLeft = left;
+            borderRight = right;
+            borderBottom = bottom;
+            borderTop = top;
+            hasBorder = true;
+        }
+    }
+
+    // 所有边框图元被丢弃，由单一主体矩形替代。
+    rectangles.removeIf([&](const AltiumSchRectangle& rect) {
+        return isBorderRect(rect.locationX, rect.locationY, rect.cornerX, rect.cornerY);
+    });
+    roundRects.removeIf([&](const AltiumSchRoundRectangle& rect) {
+        return isBorderRect(rect.locationX, rect.locationY, rect.cornerX, rect.cornerY);
+    });
+
+    if (hasPins) {
+        AltiumSchRectangle body;  // 生成的通用主体矩形。
+        // 边界量化到 DXP 整数：引脚记录以 int16 DXP 四舍五入存储，
+        // 主体边缘取同一舍入结果才能与引脚绘制位置严格重合。
+        body.locationX = AltiumCoord::toDxpInt(qMin(borderLeft, bodyMinX)) * 100000;
+        body.cornerX = AltiumCoord::toDxpInt(qMax(borderRight, bodyMaxX)) * 100000;
+        body.locationY = AltiumCoord::toDxpInt(qMin(borderBottom, bodyMinY)) * 100000;
+        body.cornerY = AltiumCoord::toDxpInt(qMax(borderTop, bodyMaxY)) * 100000;
+        // 单一引脚且无边框时包围盒退化，不生成主体（与原有行为一致）。
+        if (body.locationX != body.cornerX && body.locationY != body.cornerY) {
+            // 线宽索引 1 = Small；边框颜色沿用 EasyEDA 原始边框的 #800000。
+            body.lineWidth = 1;
+            body.lineStyle = 0;
+            body.color = AltiumSymbolConversionUtils::toAltiumColor(QColor(0x80, 0x00, 0x00));
+            body.areaColor = AltiumSymbolConversionUtils::toAltiumColor(QColor(0xFF, 0xFF, 0xB0));
+            body.isSolid = true;
+            body.ownerPartId = 1;
+            component.rectangles.append(body);
+        }
+    } else if (hasBorder) {
+        // 没有引脚时直接保留边框尺寸生成主体。
+        AltiumSchRectangle body;  // 生成的通用主体矩形。
+        body.locationX = borderLeft;
+        body.cornerX = borderRight;
+        body.locationY = borderBottom;
+        body.cornerY = borderTop;
+        body.lineWidth = 1;  // Small 线宽，与引脚分支一致。
+        body.lineStyle = 0;
+        body.color = AltiumSymbolConversionUtils::toAltiumColor(QColor(0x80, 0x00, 0x00));
+        body.areaColor = AltiumSymbolConversionUtils::toAltiumColor(QColor(0xFF, 0xFF, 0xB0));
+        body.isSolid = true;
+        body.ownerPartId = 1;
+        component.rectangles.append(body);
+    }
+
+    // 独立引脚标签/回退编号文本被丢弃：编号已并入引脚记录。
+    auto& texts = component.texts;
+    texts.erase(std::remove_if(texts.begin(),
+                               texts.end(),
+                               [](const AltiumSchText& text) { return text.isPinLabel || text.isFallbackPinNumber; }),
+                texts.end());
+
+    // Altium 符号约定：除 Designator/Comment 外的来源属性（uuid、厂商、LCSC 等）
+    // 保留为元件参数但隐藏显示，避免符号下方堆叠无意义文本。
+    for (auto& parameter : component.parameters) {
+        const QString key = parameter.name.trimmed().toLower();
+        if (key != QStringLiteral("designator") && key != QStringLiteral("comment"))
+            parameter.isHidden = true;
+    }
+
+    // 剩余图形重绘为黑色（Altium 符号约定）；通用主体保留边框颜色 #800000。
+    for (auto& rect : rectangles) {
+        if (rect.isSolid && rect.ownerPartId == 1)
+            continue;  // 生成的通用主体矩形。
+        rect.color = 0x000000;
+    }
+    for (auto& rect : roundRects)
+        rect.color = 0x000000;
+    for (auto& line : component.lines)
+        line.color = 0x000000;
+    for (auto& arc : component.arcs)
+        arc.color = 0x000000;
+    for (auto& ellipse : component.ellipses)
+        ellipse.color = 0x000000;
+    for (auto& pie : component.pies)
+        pie.color = 0x000000;
+    for (auto& arc : component.ellipticalArcs)
+        arc.color = 0x000000;
+    for (auto& polygon : component.polygons)
+        polygon.color = 0x000000;
+    for (auto& polyline : component.polylines)
+        polyline.color = 0x000000;
+    for (auto& path : component.paths)
+        path.color = 0x000000;
+    for (auto& bezier : component.beziers)
+        bezier.color = 0x000000;
+    for (auto& text : texts)
+        text.color = 0x000000;
+
+    // 图元被移除后源索引失效，回退到写入器的默认绘制顺序（主体先绘制，引脚位于上方）。
+    // 多部件符号未移除图元，保留源图元顺序。
+    if (singlePart)
+        component.graphicOrder.clear();
+}
 
 }  // namespace
 
@@ -92,12 +297,15 @@ bool ExporterAltiumSymbol::exportSymbolLibrary(const QList<IR::SymbolComponentIR
  */
 AltiumSchComponent ExporterAltiumSymbol::convertSymbol(const IR::SymbolComponentIR& data) {
     AltiumSchComponent component;  // 转换后的 Altium 符号组件。
-    component.name = data.name;
-    component.description = data.description;
+    component.name = toAltiumLatin1(data.name);
+    component.description = toAltiumLatin1(data.description);
     component.designatorPrefix = data.designatorPrefix;
     component.partCount = data.partCount;
     component.sourceMetadata = data.sourceMetadata;
-    component.aliases = data.aliases;
+    QStringList sanitizedAliases;
+    for (const QString& alias : data.aliases)
+        sanitizedAliases.append(toAltiumLatin1(alias));
+    component.aliases = sanitizedAliases;
     for (const IR::SymbolGraphicOrderIR& order : data.graphicOrder)
         component.graphicOrder.append({order.type, order.index, order.partIndex});
     const auto sourceIndexForPart = [](const auto& values, int index, int partIndex) {
@@ -158,15 +366,18 @@ AltiumSchComponent ExporterAltiumSymbol::convertSymbol(const IR::SymbolComponent
                 QStringLiteral("符号 %1 引脚 %2 的位置或长度无效，已跳过").arg(data.name).arg(pin.designator));
             continue;
         }
-        component.pins.append(convertPin(pin));
-        QList<AltiumSchText> pinTexts =
-            AltiumSymbolPinTextConverter::convert(pin, data.name, &m_diagnostics);  // 当前引脚生成的文本。
-        const int sourcePinIndex = component.pins.size() - 1;  // 当前引脚在组件列表中的索引。
-        for (AltiumSchText& pinText : pinTexts) {
-            if (pinText.isPinLabel)
-                pinText.sourcePinIndex = sourcePinIndex;
+        // Altium 风格符号：名称和编号随引脚记录内置承载，不再产生独立的标签文本。
+        AltiumSchPin altiumPin = convertPin(pin);  // 转换后的引脚记录。
+        const QString safeName = toAltiumLatin1(altiumPin.name);
+        const QString safeDesignator = toAltiumLatin1(altiumPin.designator);
+        if (safeName != altiumPin.name || safeDesignator != altiumPin.designator) {
+            m_diagnostics.append(QStringLiteral("符号 %1 引脚 %2 的名称含非 Latin-1 字符，已折算为 ASCII")
+                                     .arg(data.name)
+                                     .arg(pin.designator));
         }
-        component.texts.append(pinTexts);
+        altiumPin.name = safeName;
+        altiumPin.designator = safeDesignator;
+        component.pins.append(altiumPin);
     }
 
     // 转换图形元素
@@ -310,6 +521,7 @@ AltiumSchComponent ExporterAltiumSymbol::convertSymbol(const IR::SymbolComponent
         text.anchor = normalizeTextAnchor(sourceText.anchor, QStringLiteral("文本图元 %1").arg(i));
         text.sourceGraphicIndex = sourceIndexForPart(data.texts, i, sourceText.partIndex);
         text.sourcePartIndex = sourceText.partIndex;
+        text.text = toAltiumLatin1(text.text);
         component.texts.append(text);
     }
     for (int i = 0; i < data.textFrames.size(); ++i) {
@@ -319,7 +531,9 @@ AltiumSchComponent ExporterAltiumSymbol::convertSymbol(const IR::SymbolComponent
             m_diagnostics.append(QStringLiteral("符号 %1 文本框图元 %2 的几何参数无效，已跳过").arg(data.name).arg(i));
             continue;
         }
-        component.textFrames.append(convertTextFrame(frame));
+        AltiumSchTextFrame frameRecord = convertTextFrame(frame);  // 转换后的文本框记录。
+        frameRecord.text = toAltiumLatin1(frameRecord.text);
+        component.textFrames.append(frameRecord);
     }
     for (int i = 0; i < data.images.size(); ++i) {
         const IR::SymbolImageIR& image = data.images.at(i);  // 当前源图片图元。
@@ -398,8 +612,13 @@ AltiumSchComponent ExporterAltiumSymbol::convertSymbol(const IR::SymbolComponent
 
     component.implementations = AltiumSymbolImplementationConverter::convert(data);
 
-    // 坐标归一化：将符号中心移到原点
+    // 坐标归一化：将符号中心移到原点，并把引脚连接端整体平移到 100 mil 网格。
+    // 必须先于样式整理：引脚以 int16 DXP 存储并四舍五入，归一化后主体边界
+    // 才能量化到引脚实际存储的 DXP 整数值，避免主体比引脚宽 ±5 mil。
     centerComponent(component);
+
+    // Altium 样式整理：丢弃 EasyEDA 边框与独立引脚文本，生成通用主体并重绘内部图形。
+    applyAltiumSymbolStyle(component);
 
     return component;
 }
