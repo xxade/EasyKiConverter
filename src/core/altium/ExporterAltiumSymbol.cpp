@@ -13,6 +13,7 @@
 
 #include <QDebug>
 #include <QFile>
+#include <QRegularExpression>
 
 #include <algorithm>
 #include <climits>
@@ -107,6 +108,24 @@ void applyAltiumSymbolStyle(AltiumSchComponent& component) {
     if (component.rectangles.isEmpty() && component.roundRectangles.isEmpty()) {
         for (auto& pin : component.pins)
             pin.showName = false;
+    }
+
+    // 简单被动元件（电阻/电容/电感/晶振/保险丝）隐藏引脚编号：1/2 编号不携带语义，徒增视觉噪声；
+    // 引脚编号电气上仍保留，ERC 不受影响。判据：恰好 2 引脚、无语义名称、分类命中白名单。
+    static const QRegularExpression passiveCategoryPattern(
+        QStringLiteral("Resistor|Capacitor|Inductor|Crystal|Fuse"),
+        QRegularExpression::CaseInsensitiveOption);  // 被动元件分类白名单。
+    bool simplePassive =
+        component.pins.size() == 2 &&
+        passiveCategoryPattern.match(component.tags.join(QLatin1Char('/'))).hasMatch();  // 是否为简单被动元件。
+    for (const auto& pin : component.pins) {
+        if (!pin.name.isEmpty() && pin.name != pin.designator) {
+            simplePassive = false;  // 存在语义引脚名称时不算简单被动元件。
+        }
+    }
+    if (simplePassive) {
+        for (auto& pin : component.pins)
+            pin.showDesignator = false;
     }
 
     // 独立引脚标签/回退编号文本被丢弃：编号已并入引脚记录。
@@ -233,6 +252,7 @@ AltiumSchComponent ExporterAltiumSymbol::convertSymbol(const IR::SymbolComponent
     AltiumSchComponent component;  // 转换后的 Altium 符号组件。
     component.name = toAltiumLatin1(data.name);
     component.description = toAltiumLatin1(data.description);
+    component.tags = data.tags;
     component.designatorPrefix = data.designatorPrefix;
     component.partCount = data.partCount;
     component.sourceMetadata = data.sourceMetadata;

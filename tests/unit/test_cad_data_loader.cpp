@@ -153,8 +153,7 @@ private slots:
     /**
      * @brief 验证 LCSC 页面 JSON-LD 英文描述被注入到解析结果的 description。
      */
-    void fetchAndParseCadDataInjectsLcscEnglishDescription() {
-        // mock：测试用模拟对象。
+    void fetchAndParseCadDataInjectsLcscEnglishDescription() {  // mock：测试用模拟对象。
         MockNetworkClient mock;
         // componentId：测试使用的元器件标识或名称。
         const QString componentId = QStringLiteral("C23186");
@@ -172,6 +171,32 @@ private slots:
         QVERIFY(result.success);
         QCOMPARE(result.parsed.componentData.symbolData()->info().description,
                  QStringLiteral("10kΩ 63mW Thick Film Resistor ±1% 0402 Chip Resistor - Surface Mount RoHS"));
+    }
+
+    /**
+     * @brief 验证 EasyEDA 分类缺失时 LCSC 页面 category 被注入为 tags。
+     */
+    void fetchAndParseCadDataInjectsLcscCategoryTags() {
+        // mock：测试用模拟对象。
+        MockNetworkClient mock;
+        // componentId：测试使用的元器件标识或名称。
+        const QString componentId = QStringLiteral("C23186");
+        // fixture：去掉自带 tags 的 CAD 夹具，模拟分类缺失的元件。
+        QJsonObject fixture = readCadFixture(QStringLiteral("cad_basic"));
+        fixture.remove(QStringLiteral("tags"));
+        mock.addJsonResponse(componentUrl(componentId), responseWithResult(fixture));
+        const QByteArray html = QByteArrayLiteral(
+            "<script type=\"application/ld+json\">"
+            "{\"@type\":\"Product\",\"description\":\"4A 1.5uH Fixed Inductors\","
+            "\"category\":\"Inductors/Fixed Inductors\"}</script>");
+        mock.addResponse(QStringLiteral("https://www.lcsc.com/product-detail/%1.html").arg(componentId), html);
+
+        // result：测试得到的实际结果数据。
+        const CadFetchTaskResult result = CadDataLoader::fetchAndParseCadData(componentId, &mock);
+
+        QVERIFY(result.success);
+        QCOMPARE(result.parsed.componentData.symbolData()->info().tags,
+                 QStringList({QStringLiteral("Inductors"), QStringLiteral("Fixed Inductors")}));
     }
 
     /**

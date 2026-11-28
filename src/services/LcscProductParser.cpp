@@ -170,6 +170,9 @@ bool fillFromJsonLdProduct(const QJsonObject& product, LcscProductInfo* info) {
         return false;
     }
 
+    // 英文分类用于导出层识别简单被动元件（如 Resistors/Chip Resistor - Surface Mount）。
+    info->category = product.value(QStringLiteral("category")).toString().trimmed();
+
     // 数据手册地址在 subjectOf 中，可能是单个对象或对象数组。
     const QJsonValue subjectOf = product.value(QStringLiteral("subjectOf"));
     const auto readDatasheet = [](const QJsonObject& document) {

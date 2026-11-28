@@ -619,6 +619,85 @@ private slots:
     }
 
     /**
+     * @brief 验证简单被动元件隐藏引脚编号显示位，非被动元件保持编号。
+     * @details 电阻（2 引脚、分类 Resistors）的 conglomerate 位 0x10 应清除；
+     *          MOSFET（3 引脚、语义名称）保持显示编号。
+     */
+    void passiveSymbolHidesPinDesignatorBit() {
+        auto makeNumberedPin =
+            [](const QString& name, const QString& designator, double x, IR::PinDirection direction) {
+                IR::SymbolPinIR pin;
+                pin.name = name;
+                pin.designator = designator;
+                pin.position = QPointF(x, 0.0);
+                pin.direction = direction;
+                pin.length = 2.54;
+                return pin;
+            };
+
+        // resistor：测试用被动元件符号。
+        IR::SymbolComponentIR resistor;
+        resistor.name = QStringLiteral("PASSIVE_R");
+        resistor.tags = {QStringLiteral("Resistors")};
+        resistor.pins = {makeNumberedPin(QStringLiteral("1"), QStringLiteral("1"), 0.0, IR::PinDirection::Left),
+                         makeNumberedPin(QStringLiteral("2"), QStringLiteral("2"), 5.08, IR::PinDirection::Right)};
+
+        // mosfet：测试用非被动元件符号。
+        IR::SymbolComponentIR mosfet;
+        mosfet.name = QStringLiteral("KEEP_MOSFET");
+        mosfet.tags = {QStringLiteral("MOSFETs")};
+        mosfet.pins = {makeNumberedPin(QStringLiteral("D"), QStringLiteral("3"), 0.0, IR::PinDirection::Up),
+                       makeNumberedPin(QStringLiteral("G"), QStringLiteral("1"), 0.0, IR::PinDirection::Left),
+                       makeNumberedPin(QStringLiteral("S"), QStringLiteral("2"), 0.0, IR::PinDirection::Down)};
+
+        // tempDir：测试使用的文件系统路径。
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        // libraryPath：测试使用的文件系统路径。
+        const QString libraryPath = tempDir.filePath(QStringLiteral("passive-hides.SchLib"));
+        // exporter：负责生成测试输出的导出器实例。
+        ExporterAltiumSymbol exporter;
+        QVERIFY(exporter.exportSymbolLibrary(
+            {resistor, mosfet}, QStringLiteral("passive-hides"), libraryPath, false, false));
+
+        // 解码二进制引脚记录的编号显示位（conglomerate 0x10）。
+        auto designatorVisible = [](const QByteArray& data) {
+            QList<bool> flags;
+            int pos = 0;
+            while (pos + 4 <= data.size()) {
+                const quint32 header = static_cast<quint32>(static_cast<unsigned char>(data.at(pos))) |
+                                       (static_cast<quint32>(static_cast<unsigned char>(data.at(pos + 1))) << 8) |
+                                       (static_cast<quint32>(static_cast<unsigned char>(data.at(pos + 2))) << 16) |
+                                       (static_cast<quint32>(static_cast<unsigned char>(data.at(pos + 3))) << 24);
+                const int size = static_cast<int>(header & 0xFFFFFF);
+                if (size <= 0)
+                    break;
+                if ((header >> 24) != 0 && size > 20)
+                    flags.append((static_cast<unsigned char>(data.at(pos + 4 + 15)) & 0x10) != 0);
+                pos += 4 + size;
+            }
+            return flags;
+        };
+
+        // resistorData：测试使用的文本或数据内容。
+        QByteArray resistorData;
+        QVERIFY(readCfbStream(libraryPath, QStringLiteral("PASSIVE_R/Data"), resistorData));
+        const QList<bool> resistorFlags = designatorVisible(resistorData);
+        QCOMPARE(resistorFlags.size(), 2);
+        QVERIFY(!resistorFlags.at(0));
+        QVERIFY(!resistorFlags.at(1));
+
+        // mosfetData：测试使用的文本或数据内容。
+        QByteArray mosfetData;
+        QVERIFY(readCfbStream(libraryPath, QStringLiteral("KEEP_MOSFET/Data"), mosfetData));
+        const QList<bool> mosfetFlags = designatorVisible(mosfetData);
+        QCOMPARE(mosfetFlags.size(), 3);
+        QVERIFY(mosfetFlags.at(0));
+        QVERIFY(mosfetFlags.at(1));
+        QVERIFY(mosfetFlags.at(2));
+    }
+
+    /**
      * @brief 验证普通符号文本和可见参数统一排布在图形主体下方。
      * @details 引脚标签属于引脚局部文本，不应被移动到符号底部或改变其原始位置。
      */

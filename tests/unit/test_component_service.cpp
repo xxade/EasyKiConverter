@@ -301,6 +301,7 @@ private slots:
             "<script type=\"application/ld+json\">{\"@type\":\"BreadcrumbList\",\"items\":[\"a\"]}</script>"
             "<script type=\"application/ld+json\">{\"@type\":\"Product\",\"name\":\"YAGEO RC0402FR-1310KP\","
             "\"description\":\"10kΩ 63mW Thick Film Resistor ±1% 0402 Chip Resistor - Surface Mount RoHS\","
+            "\"category\":\"Resistors/Chip Resistor - Surface Mount\","
             "\"subjectOf\":{\"@type\":\"DigitalDocument\",\"url\":\"https://datasheet.lcsc.com/datasheet/pdf/x.pdf\"}}"
             "</script></head><body></body></html>");
 
@@ -310,6 +311,7 @@ private slots:
         QCOMPARE(product->description,
                  QStringLiteral("10kΩ 63mW Thick Film Resistor ±1% 0402 Chip Resistor - Surface Mount RoHS"));
         QCOMPARE(product->datasheetUrl, QStringLiteral("https://datasheet.lcsc.com/datasheet/pdf/x.pdf"));
+        QCOMPARE(product->category, QStringLiteral("Resistors/Chip Resistor - Surface Mount"));
     }
 
     /**

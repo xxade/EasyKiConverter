@@ -41,6 +41,7 @@ inline SymbolComponentIR toSymbolIR(const SymbolData& data) {
     // 通用元数据
     ir.name = data.info().name;
     ir.description = data.info().description;
+    ir.tags = data.info().tags;
     ir.designatorPrefix = data.info().prefix;
     ir.aliases = data.info().aliases;
 

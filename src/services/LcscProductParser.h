@@ -16,6 +16,7 @@ struct LcscProductInfo {
     QString manufacturerPart;  ///< 制造商料号。
     QString datasheetUrl;  ///< 数据手册下载地址。
     QString description;  ///< 英文元件描述（LCSC 产品详情页面的 JSON-LD 描述）。
+    QString category;  ///< 英文元件分类（JSON-LD category，如 `Resistors/Chip Resistor - Surface Mount`）。
     QStringList imageUrls;  ///< 规范化后的预览图地址列表。
 };
 
