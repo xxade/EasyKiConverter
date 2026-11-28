@@ -177,7 +177,8 @@ AltiumSchPin AltiumSymbolPinConverter::convert(const IR::SymbolPinIR& pin) {
     // Altium 原生符号惯例：普通引脚一律为 Passive（输入/输出方向由网络表决定）。
     altiumPin.electricalType = AltiumModels::PinElectricalType::Passive;
     // Altium 风格符号：名称和编号都由引脚记录内置承载（conglomerate 位 0x08/0x10）。
-    altiumPin.showName = !pin.name.trimmed().isEmpty();
+    // 当引脚名称与编号相同（常见于简单被动元件，如 1/1）时隐藏名称，避免重复标签。
+    altiumPin.showName = !pin.name.trimmed().isEmpty() && pin.name.trimmed() != pin.designator.trimmed();
     altiumPin.showDesignator = true;
     altiumPin.isHidden = false;
     // Altium 符号约定：引脚为纯黑色。toAltiumColor 会把黑色映射为默认深蓝，
