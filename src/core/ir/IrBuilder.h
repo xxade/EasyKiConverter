@@ -118,7 +118,18 @@ inline SymbolComponentIR toSymbolIR(const SymbolData& data) {
                     pir.length = qAbs(len) * EASYEDA_PX_TO_MM;
             }
 
+            // 引脚尖端方向优先由 stub 路径的向内绘制推导：stub 从锚点（连接端）向主体方向绘制，
+            // 尖端方向与之相反；部分源数据（如 C178529）的 rotation 字段是反转的，不可直接信任。
+            // EasyEDA 画布 Y 轴向下：v 正方向在视觉上朝下，h 正方向朝右。
             pir.direction = EasyedaPinTypeMap::toPinDirection(pin.settings.rotation);
+            if (lengthMatch.hasMatch()) {
+                const QChar stubAxis = lengthMatch.captured(0).trimmed().at(0);  // stub 命令字母（小写 h/v）。
+                const double stubSignedLength = lengthMatch.captured(1).toDouble();  // 带符号的 stub 长度。
+                if (stubAxis == QLatin1Char('h'))
+                    pir.direction = stubSignedLength >= 0.0 ? PinDirection::Left : PinDirection::Right;
+                else if (stubAxis == QLatin1Char('v'))
+                    pir.direction = stubSignedLength >= 0.0 ? PinDirection::Up : PinDirection::Down;
+            }
             pir.electricalType = EasyedaPinTypeMap::toPinElectricalType(static_cast<int>(pin.settings.type));
 
             // 显示控制
