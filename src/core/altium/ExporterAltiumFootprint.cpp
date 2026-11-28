@@ -4,9 +4,41 @@
 #include "utils/AltiumConstants.h"
 #include "utils/AltiumCoord.h"
 #include "utils/AltiumLayerMap.h"
+#include "utils/AltiumWriterUtils.h"
 
 #include <QFile>
 #include <QFileInfo>
+#include <QHash>
+#include <QRegularExpression>
+
+/**
+ * @brief 规范化 STEP 头部（ISO-10303-21 HEADER 段）。
+ * @details EasyEDA（SwSTEP/SolidWorks）导出的 STEP 声明 implementation_level '1' 与裸
+ *          schema 'AUTOMOTIVE_DESIGN'（即 AP203），但数据段包含 AP214 实体；Altium 打开
+ *          库时按声明校验并拒绝嵌入模型（显示占位盒）。OCCT/KiCad 输出使用
+ *          implementation_level '2;1' 与完整 AP214 标识符，Altium 正常渲染。此处把头部
+ *          改写为与 OCCT 一致的形式。
+ * @param step STEP 原始字节。
+ * @return 规范化后的 STEP 字节；头部不含可改字段时原样返回。
+ */
+static QByteArray normalizeStepHeader(const QByteArray& step) {
+    QByteArray result = step;
+    // implementation_level：'1' → '2;1'。
+    static const QRegularExpression descRe(QStringLiteral("FILE_DESCRIPTION\\s*\\(\\s*\\([^)]*\\)\\s*,\\s*'([^']*)'\\s*\\)"));
+    auto descIt = descRe.match(QString::fromLatin1(result));
+    if (descIt.hasMatch() && descIt.captured(1) == QStringLiteral("1")) {
+        result.replace(descIt.capturedStart(), descIt.capturedLength(),
+                       QStringLiteral("FILE_DESCRIPTION(\n/* description */ ('model'),\n/* implementation_level */ '2;1');").toUtf8());
+    }
+    // FILE_SCHEMA：裸 'AUTOMOTIVE_DESIGN' → 完整 AP214 标识符。
+    static const QRegularExpression schemaRe(QStringLiteral("FILE_SCHEMA\\s*\\(\\s*\\(\\s*'([^']*)'\\s*\\)\\s*\\)"));
+    auto schemaIt = schemaRe.match(QString::fromLatin1(result));
+    if (schemaIt.hasMatch() && !schemaIt.captured(1).contains(QLatin1Char('{'))) {
+        result.replace(schemaIt.capturedStart(), schemaIt.capturedLength(),
+                       QStringLiteral("FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));").toUtf8());
+    }
+    return result;
+}
 
 namespace EasyKiConverter {
 
@@ -209,7 +241,7 @@ AltiumPcbComponent ExporterAltiumFootprint::convertFootprint(const IR::Footprint
             if (model3d.hasStepData()) {
                 AltiumPcbComponent::Model3D model;  // 从 IR 转换的三维模型记录。
                 model.name = model3d.name();
-                model.stepData = model3d.stepData();
+                model.stepData = normalizeStepHeader(model3d.stepData());
                 const auto& rot = model3d.rotation();  // 模型旋转变换。
                 model.rotX = rot.x;
                 model.rotY = rot.y;
@@ -232,7 +264,7 @@ AltiumPcbComponent ExporterAltiumFootprint::convertFootprint(const IR::Footprint
     if (!stepData.isEmpty() && component.models.isEmpty()) {
         AltiumPcbComponent::Model3D model;  // 从单独 STEP 文件补建的三维模型记录。
         model.name = modelName;
-        model.stepData = stepData;
+        model.stepData = normalizeStepHeader(stepData);
         component.models.append(model);
     }
 
@@ -450,9 +482,89 @@ void ExporterAltiumFootprint::centerComponent(AltiumPcbComponent& component) {
 }
 
 /**
- * @brief 从封装包围盒和 3D 模型生成 ComponentBody
+ * @brief 从 STEP 提取几何顶点（VERTEX_POINT 引用的 CARTESIAN_POINT）的三维包围盒（毫米）。
+ * @details Altium 重新导入 STEP 时把元件体轮廓与 standoff/overallheight 设为模型网格
+ *          顶点（VERTEX_POINT）的包围盒，忽略轴线/曲面等建筑参考点（未被任何
+ *          VERTEX_POINT 引用的 CARTESIAN_POINT）。与此行为保持一致可让生成的记录
+ *          与 Altium 自身保存的记录字节一致（可见性的根因是 STEP 头部声明，见
+ *          normalizeStepHeader；轮廓差异本身不影响渲染）。
+ * @param step STEP 文件原始字节。
+ * @param minX 输出最小 X（毫米）。
+ * @param maxX 输出最大 X（毫米）。
+ * @param minY 输出最小 Y（毫米）。
+ * @param maxY 输出最大 Y（毫米）。
+ * @param minZ 输出最小 Z（毫米）。
+ * @param maxZ 输出最大 Z（毫米）。
+ * @return 成功提取到至少一个顶点时返回 true。
+ */
+static bool stepVertexBounds(const QByteArray& step, double* minX, double* maxX, double* minY, double* maxY,
+                             double* minZ, double* maxZ) {
+    constexpr double outlierLimit = 100.0;  // 毫米；超出此值的坐标视为导出器伪影（占位“无限远”点），忽略。
+    struct StepPoint3 {
+        double x;
+        double y;
+        double z;
+    };  // STEP 点坐标（毫米）。
+
+    // 实体实例：'#编号 = CARTESIAN_POINT('名称', (x, y, z))'。
+    static const QRegularExpression cpRe(QStringLiteral("#(\\d+) = CARTESIAN_POINT\\s*\\(\\s*'[^']*'\\s*,\\s*\\(([^)]*)\\)"));
+    QHash<int, StepPoint3> points;  // 实体编号 → 坐标。
+    auto cpIt = cpRe.globalMatch(QString::fromLatin1(step));
+    while (cpIt.hasNext()) {
+        const auto match = cpIt.next();
+        const QStringList parts = match.captured(2).split(QStringLiteral(","));
+        if (parts.size() < 3)
+            continue;
+        bool okX = false, okY = false, okZ = false;  // 坐标数值解析是否成功。
+        const double x = parts.at(0).trimmed().toDouble(&okX);
+        const double y = parts.at(1).trimmed().toDouble(&okY);
+        const double z = parts.at(2).trimmed().toDouble(&okZ);
+        if (okX && okY && okZ)
+            points.insert(match.captured(1).toInt(), {x, y, z});
+    }
+
+    // 顶点实例：'#编号 = VERTEX_POINT('名称', #坐标编号)'。
+    static const QRegularExpression vpRe(QStringLiteral("#\\d+ = VERTEX_POINT\\s*\\(\\s*'[^']*'\\s*,\\s*#(\\d+)"));
+    double loX = 0.0, hiX = 0.0;  // X 上下界。
+    double loY = 0.0, hiY = 0.0;  // Y 上下界。
+    double loZ = 0.0, hiZ = 0.0;  // Z 上下界。
+    bool found = false;  // 是否提取到有效顶点。
+    auto vpIt = vpRe.globalMatch(QString::fromLatin1(step));
+    while (vpIt.hasNext()) {
+        const auto match = vpIt.next();
+        const auto point = points.value(match.captured(1).toInt(), {0.0, 0.0, 0.0});
+        if (qAbs(point.x) > outlierLimit || qAbs(point.y) > outlierLimit || qAbs(point.z) > outlierLimit)
+            continue;  // 伪影点不参与包围盒。
+        if (!found) {
+            loX = hiX = point.x;
+            loY = hiY = point.y;
+            loZ = hiZ = point.z;
+            found = true;
+        } else {
+            loX = qMin(loX, point.x);
+            hiX = qMax(hiX, point.x);
+            loY = qMin(loY, point.y);
+            hiY = qMax(hiY, point.y);
+            loZ = qMin(loZ, point.z);
+            hiZ = qMax(hiZ, point.z);
+        }
+    }
+    if (found) {
+        *minX = loX;
+        *maxX = hiX;
+        *minY = loY;
+        *maxY = hiY;
+        *minZ = loZ;
+        *maxZ = hiZ;
+    }
+    return found;
+}
+
+/**
+ * @brief 从 3D 模型生成 ComponentBody
  * @details 在 MECHANICAL1 层为每个嵌入的 STEP 模型创建一个矩形轮廓。
- *          轮廓基于所有图元的包围盒生成。
+ *          轮廓取自模型网格顶点（VERTEX_POINT）的三维包围盒（与 Altium 重新导入 STEP
+ *          的行为一致），解析失败时退回所有图元的包围盒。
  * @param component 待生成 ComponentBody 的 Altium 封装组件。
  */
 void ExporterAltiumFootprint::generateComponentBody(AltiumPcbComponent& component) {
@@ -474,11 +586,13 @@ void ExporterAltiumFootprint::generateComponentBody(AltiumPcbComponent& componen
             hash ^= static_cast<uint8_t>(byte);
             hash *= 0x100000001B3ULL;
         }
+        // Altium 自身的 GUID 均为 UUID v4 形式；按相同格式构造标识符
+        // （第三组首 nibble = 4 版本，第四组首 nibble ∈ 8..B 变体）。
         return QString("{%1-%2-%3-%4-%5}")
             .arg((hash >> 32) & 0xFFFFFFFF, 8, 16, QChar('0'))
             .arg((hash >> 16) & 0xFFFF, 4, 16, QChar('0'))
-            .arg(hash & 0xFFFF, 4, 16, QChar('0'))
-            .arg(((~hash) >> 48) & 0xFFFF, 4, 16, QChar('0'))
+            .arg((hash & 0x0FFF) | 0x4000, 4, 16, QChar('0'))
+            .arg((((~hash) >> 48) & 0x0FFF) | 0x8000, 4, 16, QChar('0'))
             .arg((~hash) & 0xFFFFFFFFFFFFLL, 12, 16, QChar('0'))
             .toUpper();
     };
@@ -493,6 +607,8 @@ void ExporterAltiumFootprint::generateComponentBody(AltiumPcbComponent& componen
         AltiumPcbComponentBody body;  // 当前模型对应的 ComponentBody 记录。
         body.modelId = modelId;
         body.modelName = model.name;
+        body.identifier = AltiumWriterUtils::bodyIdentifierCodes(component.name);
+        body.modelChecksum = static_cast<int32_t>(AltiumWriterUtils::stepModelChecksum(model.stepData));
         body.model2dRotX = model.x;
         body.model2dRotY = model.y;
         body.model3dRotX = model.rotX;
@@ -500,12 +616,24 @@ void ExporterAltiumFootprint::generateComponentBody(AltiumPcbComponent& componen
         body.model3dRotZ = model.rotZ;
         body.model3dDzRaw = AltiumCoord::mmToRaw(model.dz);
         body.overallHeightRaw = AltiumCoord::mmToRaw(qMax(component.height, 0.2));
-
-        // 矩形轮廓
-        body.outline = {QPointF(bounds.minX, bounds.minY),
-                        QPointF(bounds.maxX, bounds.minY),
-                        QPointF(bounds.maxX, bounds.maxY),
-                        QPointF(bounds.minX, bounds.maxY)};
+        // Altium 重新导入 STEP 时把元件体轮廓与 standoff/overallheight 设为模型网格顶点
+        // （VERTEX_POINT）的包围盒；按该行为设置使记录与 Altium 自身保存的字节一致。
+        double stepMinX = 0.0, stepMaxX = 0.0, stepMinY = 0.0, stepMaxY = 0.0, stepMinZ = 0.0, stepMaxZ = 0.0;
+        if (stepVertexBounds(model.stepData, &stepMinX, &stepMaxX, &stepMinY, &stepMaxY, &stepMinZ, &stepMaxZ)) {
+            body.standoffHeightRaw = AltiumCoord::mmToRaw(stepMinZ);
+            body.overallHeightRaw = AltiumCoord::mmToRaw(stepMaxZ);
+            // 矩形轮廓：与模型 XY 包围盒一致（原始坐标单位）。
+            body.outline = {QPointF(AltiumCoord::mmToRaw(stepMinX), AltiumCoord::mmToRaw(stepMinY)),
+                            QPointF(AltiumCoord::mmToRaw(stepMaxX), AltiumCoord::mmToRaw(stepMinY)),
+                            QPointF(AltiumCoord::mmToRaw(stepMaxX), AltiumCoord::mmToRaw(stepMaxY)),
+                            QPointF(AltiumCoord::mmToRaw(stepMinX), AltiumCoord::mmToRaw(stepMaxY))};
+        } else {
+            // 无法解析 STEP 包围盒时退回图元包围盒轮廓。
+            body.outline = {QPointF(bounds.minX, bounds.minY),
+                            QPointF(bounds.maxX, bounds.minY),
+                            QPointF(bounds.maxX, bounds.maxY),
+                            QPointF(bounds.minX, bounds.maxY)};
+        }
 
         component.bodies.append(body);
     }

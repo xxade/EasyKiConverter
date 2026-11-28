@@ -5105,7 +5105,13 @@ private slots:
             // params：测试用参数集合。
             const auto& params = object.componentBody.parameters;
             const auto expectedMil = [](double millimeters) {
-                return QString::number(AltiumCoord::mmToRaw(millimeters) / 10000.0, 'f', 4) + QStringLiteral("mil");
+                // Altium 的 mil 字符串省略末尾多余的 0（如 "0mil"、"0.5mil"）。
+                QString s = QString::number(AltiumCoord::mmToRaw(millimeters) / 10000.0, 'f', 4);
+                while (s.endsWith('0'))
+                    s.chop(1);
+                if (s.endsWith('.'))
+                    s.chop(1);
+                return s + QStringLiteral("mil");
             };
             // modelName：测试使用的元器件标识或名称。
             const QString modelName = params.value(QStringLiteral("MODEL.NAME"));

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QByteArray>
 #include <QSet>
 #include <QString>
 #include <QStringList>
@@ -103,6 +104,36 @@ inline QStringList makeUniqueSectionKeys(const QStringList& names) {
         result.append(candidate);
     }
     return result;
+}
+
+/**
+ * @brief 计算 Altium 3D 模型校验和（未压缩 STEP 载荷的位置加权字节和，模 2^32）。
+ * @param stepPayload 未压缩的 STEP 字节。
+ * @return 32 位校验和。
+ * @details 与 Altium 3D 引擎一致：字节 i 的权重为 i==0 ? 1 : i。
+ */
+inline uint32_t stepModelChecksum(const QByteArray& stepPayload) {
+    uint32_t checksum = 0;  // 累加校验和。
+    for (int i = 0; i < stepPayload.size(); ++i) {
+        const uint32_t weight = (i == 0) ? 1u : static_cast<uint32_t>(i);  // 位置权重。
+        checksum += static_cast<uint8_t>(stepPayload.at(i)) * weight;
+    }
+    return checksum;
+}
+
+/**
+ * @brief 将封装名编码为 Altium IDENTIFIER 字段（ASCII 码点逗号列表）。
+ * @param name 封装名称。
+ * @return 形如 "67,48,52,48,50" 的码点列表；空名返回空串。
+ */
+inline QString bodyIdentifierCodes(const QString& name) {
+    QString encoded;  // 码点列表。
+    for (int i = 0; i < name.size(); ++i) {
+        if (i > 0)
+            encoded += ",";
+        encoded += QString::number(static_cast<int>(name.at(i).unicode()));
+    }
+    return encoded;
 }
 
 }  // namespace AltiumWriterUtils
