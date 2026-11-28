@@ -4,8 +4,6 @@
 #include "utils/AltiumLayerMap.h"
 #include "utils/AltiumSymbolConversionUtils.h"
 
-#include <QSet>
-
 namespace EasyKiConverter {
 
 /**
@@ -147,25 +145,6 @@ void applyElectricalDecoration(const IR::SymbolPinIR& pin, AltiumSchPin& altiumP
 }
 
 /**
- * @brief 按常见网络名称将 EasyEDA 电源引脚标记为 Altium Power 类型。
- * @param pin 统一 IR 中的引脚。
- * @param altiumPin 待更新的 Altium 引脚记录。
- */
-void applyPowerPinType(const IR::SymbolPinIR& pin, AltiumSchPin& altiumPin) {
-    if (altiumPin.electricalType == AltiumModels::PinElectricalType::Power)
-        return;
-
-    static const QSet<QString> powerPinNames = {
-        "GND",      "AGND",    "DGND",     "PGND",      "SGND",  "CGND", "GNDP", "GNDN", "VCC",
-        "VDD",      "AVCC",    "AVDD",     "DVDD",      "IOVDD", "PVDD", "SVDD", "VDDA", "VDDIO",
-        "VDDS",     "VDDP",    "VBUS",     "VSYS",      "VIN",   "5V",   "3V3",  "1V8",  "USB_VDD",
-        "ADC_AVDD", "VREG_IN", "VREG_OUT", "VREG_VOUT", "VEE",   "VSS",  "VSSA",
-    };
-    if (powerPinNames.contains(pin.name.toUpper().trimmed()))
-        altiumPin.electricalType = AltiumModels::PinElectricalType::Power;
-}
-
-/**
  * @brief 转换引脚基础几何、显示属性、电气类型和装饰。
  * @param pin 统一 IR 中的引脚。
  * @return 转换后的 Altium 引脚记录。
@@ -177,8 +156,8 @@ AltiumSchPin AltiumSymbolPinConverter::convert(const IR::SymbolPinIR& pin) {
     altiumPin.locationX = AltiumCoord::mmToRaw(pin.position.x());
     altiumPin.locationY = AltiumCoord::mmToRaw(pin.position.y());
     altiumPin.length = pin.length > 0.0 ? AltiumCoord::mmToRaw(pin.length) : 100000;
-    altiumPin.electricalType =
-        static_cast<AltiumModels::PinElectricalType>(AltiumLayerMap::toAltiumElectricalType(pin.electricalType));
+    // Altium 原生符号惯例：普通引脚一律为 Passive（输入/输出方向由网络表决定）。
+    altiumPin.electricalType = AltiumModels::PinElectricalType::Passive;
     altiumPin.orientation =
         static_cast<AltiumModels::PinOrientation>(AltiumLayerMap::toAltiumPinOrientation(pin.direction));
     // Altium 风格符号：名称和编号都由引脚记录内置承载（conglomerate 位 0x08/0x10）。
@@ -200,7 +179,6 @@ AltiumSchPin AltiumSymbolPinConverter::convert(const IR::SymbolPinIR& pin) {
     applyElectricalDecoration(pin, altiumPin);
     altiumPin.ownerPartId = pin.commonToAllParts ? -1 : AltiumSymbolConversionUtils::toAltiumOwnerPartId(pin.partIndex);
     altiumPin.sourcePartIndex = pin.partIndex;
-    applyPowerPinType(pin, altiumPin);
     return altiumPin;
 }
 
