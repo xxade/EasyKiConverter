@@ -96,6 +96,12 @@ void applyAltiumSymbolStyle(AltiumSchComponent& component) {
         rect.isSolid = true;
     }
 
+    // 符号没有主体矩形时同样隐藏引脚名称：无主体意味着纯图形符号，引脚只保留编号。
+    if (component.rectangles.isEmpty() && component.roundRectangles.isEmpty()) {
+        for (auto& pin : component.pins)
+            pin.showName = false;
+    }
+
     // 独立引脚标签/回退编号文本被丢弃：编号已并入引脚记录。
     auto& texts = component.texts;
     texts.erase(std::remove_if(texts.begin(),
