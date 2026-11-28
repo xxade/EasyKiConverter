@@ -153,13 +153,29 @@ AltiumSchPin AltiumSymbolPinConverter::convert(const IR::SymbolPinIR& pin) {
     AltiumSchPin altiumPin;  // 转换后的 Altium 引脚记录。
     altiumPin.name = pin.name;
     altiumPin.designator = pin.designator;
-    altiumPin.locationX = AltiumCoord::mmToRaw(pin.position.x());
-    altiumPin.locationY = AltiumCoord::mmToRaw(pin.position.y());
-    altiumPin.length = pin.length > 0.0 ? AltiumCoord::mmToRaw(pin.length) : 100000;
-    // Altium 原生符号惯例：普通引脚一律为 Passive（输入/输出方向由网络表决定）。
-    altiumPin.electricalType = AltiumModels::PinElectricalType::Passive;
+    // Altium 原生约定：location 是引脚的主体端，连接端沿朝向向外偏移引脚长度；
+    // EasyEDA 锚点是连接端，因此按朝向把锚点平移回主体端。
     altiumPin.orientation =
         static_cast<AltiumModels::PinOrientation>(AltiumLayerMap::toAltiumPinOrientation(pin.direction));
+    altiumPin.length = pin.length > 0.0 ? AltiumCoord::mmToRaw(pin.length) : 100000;
+    altiumPin.locationX = AltiumCoord::mmToRaw(pin.position.x());
+    altiumPin.locationY = AltiumCoord::mmToRaw(pin.position.y());
+    switch (altiumPin.orientation) {
+        case AltiumModels::PinOrientation::Right:
+            altiumPin.locationX -= altiumPin.length;
+            break;
+        case AltiumModels::PinOrientation::Left:
+            altiumPin.locationX += altiumPin.length;
+            break;
+        case AltiumModels::PinOrientation::Up:
+            altiumPin.locationY -= altiumPin.length;
+            break;
+        case AltiumModels::PinOrientation::Down:
+            altiumPin.locationY += altiumPin.length;
+            break;
+    }
+    // Altium 原生符号惯例：普通引脚一律为 Passive（输入/输出方向由网络表决定）。
+    altiumPin.electricalType = AltiumModels::PinElectricalType::Passive;
     // Altium 风格符号：名称和编号都由引脚记录内置承载（conglomerate 位 0x08/0x10）。
     altiumPin.showName = !pin.name.trimmed().isEmpty();
     altiumPin.showDesignator = true;
