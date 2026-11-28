@@ -1,5 +1,4 @@
 record=1|owner=-1|display=-1|index=-1
-record=14|owner=1|display=-1|index=-1
 record=12|owner=1|display=-1|index=1
 record=12|owner=1|display=-1|index=2
 record=11|owner=1|display=-1|index=3

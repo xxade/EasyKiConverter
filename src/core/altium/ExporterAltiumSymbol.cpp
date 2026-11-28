@@ -69,118 +69,31 @@ QString toAltiumLatin1(const QString& value) {
 
 /**
  * @brief 将符号整理为 Altium 原生样式。
- * @details EasyEDA 边框矩形和独立的引脚标签文本被丢弃（边框由 Altium 通用主体替代，
- *          名称和编号由引脚记录内置承载）；剩余内部图形统一重绘为黑色；
- *          主体矩形按引脚主体端包围盒生成（直角、Border=Small、填充 #FFFFB0）。
+ * @details Altium 主体矩形只由 EasyEDA 原始矩形图元映射产生：源符号没有矩形图元时
+ *          不生成主体矩形；源矩形统一重绘为主体样式（边框 #800000、填充 #FFFFB0、
+ *          Border=Small）。独立的引脚标签文本被丢弃（名称和编号由引脚记录内置承载），
+ *          其余图形统一重绘为蓝色 #0000F5。
  * @param component 待整理的 Altium 符号组件。
  */
 void applyAltiumSymbolStyle(AltiumSchComponent& component) {
-    // 多部件符号保留各自的部件轮廓图元与图元顺序，不做通用主体替换。
-    const bool singlePart = component.partCount <= 1;
-
-    int bodyMinX = INT_MAX, bodyMinY = INT_MAX, bodyMaxX = INT_MIN, bodyMaxY = INT_MIN;  // 引脚主体端包围盒。
-    for (const auto& pin : singlePart ? component.pins : QList<AltiumSchPin>()) {
-        bodyMinX = qMin(bodyMinX, pin.locationX);
-        bodyMinY = qMin(bodyMinY, pin.locationY);
-        bodyMaxX = qMax(bodyMaxX, pin.locationX);
-        bodyMaxY = qMax(bodyMaxY, pin.locationY);
+    // 矩形/圆角矩形与 EasyEDA 源矩形一一对应：统一重绘为 Altium 主体样式；
+    // 源符号没有矩形图元时不生成任何主体矩形。
+    const uint32_t borderBrown =
+        AltiumSymbolConversionUtils::toAltiumColor(QColor(0x80, 0x00, 0x00));  // 主体边框颜色。
+    const uint32_t bodyFill = AltiumSymbolConversionUtils::toAltiumColor(QColor(0xFF, 0xFF, 0xB0));  // 主体填充颜色。
+    for (auto& rect : component.rectangles) {
+        rect.lineWidth = 1;  // Small 线宽。
+        rect.lineStyle = 0;
+        rect.color = borderBrown;
+        rect.areaColor = bodyFill;
+        rect.isSolid = true;
     }
-    const bool hasPins = singlePart && bodyMinX != INT_MAX;
-
-    // EasyEDA 边框矩形决定主体高度，引脚主体端包围盒决定主体宽度：
-    // 通用主体取两者的并集，恰好包住引脚主体端且高度不小于原始边框，
-    // 输出为唯一的直角矩形（RECORD=14），黑色细边框 + 填充 #FFFFB0，归属部件 1。
-    // EasyEDA 边框沿引脚主体端绘制：以引脚主体端包围盒为基准识别边框图元，
-    // 两个方向的尺寸都不小于包围盒的 0.4 倍视为边框（EasyEDA 原始边框
-    // 可能比引脚主体端窄或高，如 C456015 的圆角边框；包围盒退化时
-    // 任何足够大的矩形图元都视为边框）。
-    const auto isBorderRect = [&](int x0, int y0, int x1, int y1) {
-        if (!hasPins)
-            return false;
-        const int left = qMin(x0, x1), right = qMax(x0, x1);
-        const int bottom = qMin(y0, y1), top = qMax(y0, y1);
-        const double widthRatio = static_cast<double>(right - left) / qMax(1, bodyMaxX - bodyMinX);
-        const double heightRatio = static_cast<double>(top - bottom) / qMax(1, bodyMaxY - bodyMinY);
-        return widthRatio >= 0.4 && heightRatio >= 0.4;
-    };
-    const auto areaOf = [](int x0, int y0, int x1, int y1) { return std::abs(x1 - x0) * std::abs(y1 - y0); };
-
-    auto& rectangles = component.rectangles;
-    auto& roundRects = component.roundRectangles;
-
-    // 面积最大的边框图元（矩形或圆角矩形）作为边框尺寸来源。
-    bool hasBorder = false;  // 是否找到边框图元。
-    int borderLeft = INT_MAX, borderRight = INT_MIN;  // 边框的水平范围。
-    int borderBottom = INT_MAX, borderTop = INT_MIN;  // 边框的垂直范围。
-    int borderArea = 0;  // 当前边框候选的面积。
-    for (const auto& rect : rectangles) {
-        const int left = qMin(rect.locationX, rect.cornerX), right = qMax(rect.locationX, rect.cornerX);
-        const int bottom = qMin(rect.locationY, rect.cornerY), top = qMax(rect.locationY, rect.cornerY);
-        if (isBorderRect(rect.locationX, rect.locationY, rect.cornerX, rect.cornerY) &&
-            areaOf(left, bottom, right, top) > borderArea) {
-            borderArea = areaOf(left, bottom, right, top);
-            borderLeft = left;
-            borderRight = right;
-            borderBottom = bottom;
-            borderTop = top;
-            hasBorder = true;
-        }
-    }
-    for (const auto& rect : roundRects) {
-        const int left = qMin(rect.locationX, rect.cornerX), right = qMax(rect.locationX, rect.cornerX);
-        const int bottom = qMin(rect.locationY, rect.cornerY), top = qMax(rect.locationY, rect.cornerY);
-        if (isBorderRect(rect.locationX, rect.locationY, rect.cornerX, rect.cornerY) &&
-            areaOf(left, bottom, right, top) > borderArea) {
-            borderArea = areaOf(left, bottom, right, top);
-            borderLeft = left;
-            borderRight = right;
-            borderBottom = bottom;
-            borderTop = top;
-            hasBorder = true;
-        }
-    }
-
-    // 所有边框图元被丢弃，由单一主体矩形替代。
-    rectangles.removeIf([&](const AltiumSchRectangle& rect) {
-        return isBorderRect(rect.locationX, rect.locationY, rect.cornerX, rect.cornerY);
-    });
-    roundRects.removeIf([&](const AltiumSchRoundRectangle& rect) {
-        return isBorderRect(rect.locationX, rect.locationY, rect.cornerX, rect.cornerY);
-    });
-
-    if (hasPins) {
-        AltiumSchRectangle body;  // 生成的通用主体矩形。
-        // 边界量化到 DXP 整数：引脚记录以 int16 DXP 四舍五入存储，
-        // 主体边缘取同一舍入结果才能与引脚绘制位置严格重合。
-        body.locationX = AltiumCoord::toDxpInt(qMin(borderLeft, bodyMinX)) * 100000;
-        body.cornerX = AltiumCoord::toDxpInt(qMax(borderRight, bodyMaxX)) * 100000;
-        body.locationY = AltiumCoord::toDxpInt(qMin(borderBottom, bodyMinY)) * 100000;
-        body.cornerY = AltiumCoord::toDxpInt(qMax(borderTop, bodyMaxY)) * 100000;
-        // 单一引脚且无边框时包围盒退化，不生成主体（与原有行为一致）。
-        if (body.locationX != body.cornerX && body.locationY != body.cornerY) {
-            // 线宽索引 1 = Small；边框颜色沿用 EasyEDA 原始边框的 #800000。
-            body.lineWidth = 1;
-            body.lineStyle = 0;
-            body.color = AltiumSymbolConversionUtils::toAltiumColor(QColor(0x80, 0x00, 0x00));
-            body.areaColor = AltiumSymbolConversionUtils::toAltiumColor(QColor(0xFF, 0xFF, 0xB0));
-            body.isSolid = true;
-            body.ownerPartId = 1;
-            component.rectangles.append(body);
-        }
-    } else if (hasBorder) {
-        // 没有引脚时直接保留边框尺寸生成主体。
-        AltiumSchRectangle body;  // 生成的通用主体矩形。
-        body.locationX = borderLeft;
-        body.cornerX = borderRight;
-        body.locationY = borderBottom;
-        body.cornerY = borderTop;
-        body.lineWidth = 1;  // Small 线宽，与引脚分支一致。
-        body.lineStyle = 0;
-        body.color = AltiumSymbolConversionUtils::toAltiumColor(QColor(0x80, 0x00, 0x00));
-        body.areaColor = AltiumSymbolConversionUtils::toAltiumColor(QColor(0xFF, 0xFF, 0xB0));
-        body.isSolid = true;
-        body.ownerPartId = 1;
-        component.rectangles.append(body);
+    for (auto& rect : component.roundRectangles) {
+        rect.lineWidth = 1;  // Small 线宽。
+        rect.lineStyle = 0;
+        rect.color = borderBrown;
+        rect.areaColor = bodyFill;
+        rect.isSolid = true;
     }
 
     // 独立引脚标签/回退编号文本被丢弃：编号已并入引脚记录。
@@ -198,23 +111,13 @@ void applyAltiumSymbolStyle(AltiumSchComponent& component) {
             parameter.isHidden = true;
     }
 
-    // 剩余图形统一重绘为蓝色 #0000F5；填充区域同样折算为蓝色。
-    // 通用主体保留边框颜色 #800000 与填充 #FFFFB0，文本保持黑色。
+    // 其余图形统一重绘为蓝色 #0000F5；填充区域同样折算为蓝色；文本保持黑色。
+    // 矩形/圆角矩形已在上方按主体样式重绘，不参与蓝色折算。
     const uint32_t graphicsBlue =
         AltiumSymbolConversionUtils::toAltiumColor(QColor(0x00, 0x00, 0xF5));  // 图形线条与区域填充统一使用的蓝色。
-    const uint32_t bodyAreaColor =
-        AltiumSymbolConversionUtils::toAltiumColor(QColor(0xFF, 0xFF, 0xB0));  // 主体填充色。
-    const auto blueArea = [graphicsBlue](uint32_t areaColor) { return areaColor == 0xFFFFFF ? 0xFFFFFF : graphicsBlue; };
-    for (auto& rect : rectangles) {
-        if (rect.isSolid && rect.ownerPartId == 1 && rect.areaColor == bodyAreaColor)
-            continue;  // 生成的通用主体矩形。
-        rect.color = graphicsBlue;
-        rect.areaColor = blueArea(rect.areaColor);
-    }
-    for (auto& rect : roundRects) {
-        rect.color = graphicsBlue;
-        rect.areaColor = blueArea(rect.areaColor);
-    }
+    const auto blueArea = [graphicsBlue](uint32_t areaColor) {
+        return areaColor == 0xFFFFFF ? 0xFFFFFF : graphicsBlue;
+    };
     for (auto& line : component.lines)
         line.color = graphicsBlue;
     for (auto& arc : component.arcs)
@@ -244,9 +147,10 @@ void applyAltiumSymbolStyle(AltiumSchComponent& component) {
     for (auto& text : texts)
         text.color = 0x000000;
 
-    // 图元被移除后源索引失效，回退到写入器的默认绘制顺序（主体先绘制，引脚位于上方）。
-    // 多部件符号未移除图元，保留源图元顺序。
-    if (singlePart)
+    // EasyEDA 图元顺序的索引指向源形状数组，与 Altium 模型图元数组不一致：
+    // 单部件符号统一清除，回退到写入器默认绘制顺序（主体先绘制，引脚位于上方）；
+    // 多部件符号保留源顺序（其索引在模型中有效，部件轮廓需按源顺序绘制）。
+    if (component.partCount <= 1)
         component.graphicOrder.clear();
 }
 

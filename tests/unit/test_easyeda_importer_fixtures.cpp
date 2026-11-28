@@ -321,7 +321,7 @@ private slots:
         QVERIFY(outputFile.open(QIODevice::ReadOnly));
         // schLibData：测试使用的文本或数据内容。
         const QByteArray schLibData = outputFile.readAll();
-        QVERIFY(schLibData.contains("RECORD=14"));  // 矩形主体（无半径的 RECORD=10 在 Altium 中不可见）
+        QVERIFY(schLibData.contains("RECORD=10"));  // 主体矩形由 EasyEDA 源矩形直接映射（带圆角半径的 RECORD=10）
         QVERIFY(schLibData.contains("RECORD=5"));  // 路径中的三次 Bézier
         QVERIFY(schLibData.contains("RECORD=6"));  // 路径中的线段
         QVERIFY(schLibData.contains("RECORD=12"));  // 原生圆弧
@@ -397,7 +397,7 @@ private slots:
             }
             // recordType：测试使用的配置值或状态。
             const QString recordType = record.parameters.value(QStringLiteral("RECORD"));
-            foundRectangle |= recordType == QStringLiteral("14");  // 矩形主体
+            foundRectangle |= recordType == QStringLiteral("10");  // 主体矩形：由 EasyEDA 源矩形直接映射（圆角）
             foundBezier |= recordType == QStringLiteral("5");
             foundLine |= recordType == QStringLiteral("6");
             foundArc |= recordType == QStringLiteral("12");
