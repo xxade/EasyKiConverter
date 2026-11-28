@@ -198,32 +198,49 @@ void applyAltiumSymbolStyle(AltiumSchComponent& component) {
             parameter.isHidden = true;
     }
 
-    // 剩余图形重绘为黑色（Altium 符号约定）；通用主体保留边框颜色 #800000。
+    // 剩余图形统一重绘为蓝色 #0000F5；填充区域同样折算为蓝色。
+    // 通用主体保留边框颜色 #800000 与填充 #FFFFB0，文本保持黑色。
+    const uint32_t graphicsBlue =
+        AltiumSymbolConversionUtils::toAltiumColor(QColor(0x00, 0x00, 0xF5));  // 图形线条与区域填充统一使用的蓝色。
+    const uint32_t bodyAreaColor =
+        AltiumSymbolConversionUtils::toAltiumColor(QColor(0xFF, 0xFF, 0xB0));  // 主体填充色。
+    const auto blueArea = [graphicsBlue](uint32_t areaColor) { return areaColor == 0xFFFFFF ? 0xFFFFFF : graphicsBlue; };
     for (auto& rect : rectangles) {
-        if (rect.isSolid && rect.ownerPartId == 1)
+        if (rect.isSolid && rect.ownerPartId == 1 && rect.areaColor == bodyAreaColor)
             continue;  // 生成的通用主体矩形。
-        rect.color = 0x000000;
+        rect.color = graphicsBlue;
+        rect.areaColor = blueArea(rect.areaColor);
     }
-    for (auto& rect : roundRects)
-        rect.color = 0x000000;
+    for (auto& rect : roundRects) {
+        rect.color = graphicsBlue;
+        rect.areaColor = blueArea(rect.areaColor);
+    }
     for (auto& line : component.lines)
-        line.color = 0x000000;
+        line.color = graphicsBlue;
     for (auto& arc : component.arcs)
-        arc.color = 0x000000;
-    for (auto& ellipse : component.ellipses)
-        ellipse.color = 0x000000;
-    for (auto& pie : component.pies)
-        pie.color = 0x000000;
-    for (auto& arc : component.ellipticalArcs)
-        arc.color = 0x000000;
-    for (auto& polygon : component.polygons)
-        polygon.color = 0x000000;
+        arc.color = graphicsBlue;
+    for (auto& ellipse : component.ellipses) {
+        ellipse.color = graphicsBlue;
+        ellipse.areaColor = blueArea(ellipse.areaColor);
+    }
+    for (auto& pie : component.pies) {
+        pie.color = graphicsBlue;
+        pie.areaColor = blueArea(pie.areaColor);
+    }
+    for (auto& arc : component.ellipticalArcs) {
+        arc.color = graphicsBlue;
+        arc.areaColor = blueArea(arc.areaColor);
+    }
+    for (auto& polygon : component.polygons) {
+        polygon.color = graphicsBlue;
+        polygon.areaColor = blueArea(polygon.areaColor);
+    }
     for (auto& polyline : component.polylines)
-        polyline.color = 0x000000;
+        polyline.color = graphicsBlue;
     for (auto& path : component.paths)
-        path.color = 0x000000;
+        path.color = graphicsBlue;
     for (auto& bezier : component.beziers)
-        bezier.color = 0x000000;
+        bezier.color = graphicsBlue;
     for (auto& text : texts)
         text.color = 0x000000;
 
