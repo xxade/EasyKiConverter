@@ -20,6 +20,7 @@
 #include "SymbolIR.h"
 #include "models/SymbolData.h"
 
+#include <QLineF>
 #include <QRegularExpression>
 
 #include <algorithm>
@@ -118,17 +119,57 @@ inline SymbolComponentIR toSymbolIR(const SymbolData& data) {
                     pir.length = qAbs(len) * EASYEDA_PX_TO_MM;
             }
 
-            // 引脚尖端方向优先由 stub 路径的向内绘制推导：stub 从锚点（连接端）向主体方向绘制，
-            // 尖端方向与之相反；部分源数据（如 C178529）的 rotation 字段是反转的，不可直接信任。
-            // EasyEDA 画布 Y 轴向下：v 正方向在视觉上朝下，h 正方向朝右。
+            // 方向由 stub 路径几何推导：锚点是引脚尖端，stub 另一端是主体侧端点。
+            // 不同源的绘制方向不同（C178529 从锚点向主体内画，电容符号从主体向锚点外画），
+            // rotation 字段也可能反转，因此只有几何推导可靠；解析失败时回退 rotation。
+            // EasyEDA 画布 Y 轴向下：Δy 正为视觉朝下，Δx 正为视觉朝右。
             pir.direction = EasyedaPinTypeMap::toPinDirection(pin.settings.rotation);
-            if (lengthMatch.hasMatch()) {
-                const QChar stubAxis = lengthMatch.captured(0).trimmed().at(0);  // stub 命令字母（小写 h/v）。
-                const double stubSignedLength = lengthMatch.captured(1).toDouble();  // 带符号的 stub 长度。
-                if (stubAxis == QLatin1Char('h'))
-                    pir.direction = stubSignedLength >= 0.0 ? PinDirection::Left : PinDirection::Right;
-                else if (stubAxis == QLatin1Char('v'))
-                    pir.direction = stubSignedLength >= 0.0 ? PinDirection::Up : PinDirection::Down;
+            static const QRegularExpression stubCommand(
+                QStringLiteral("([MmLlHhVv])((?:\\s*-?\\d+(?:\\.\\d+)?){1,2})"));  // stub 命令与数值。
+            QPointF stubStartPoint;  // stub 起始端点。
+            QPointF stubCursor;  // stub 当前端点。
+            bool hasStubStart = false;  // stub 起始端点是否解析成功。
+            auto stubIterator = stubCommand.globalMatch(pathStr);
+            while (stubIterator.hasNext()) {
+                const QRegularExpressionMatch match = stubIterator.next();
+                const QChar command = match.captured(1).at(0);  // stub 命令字母。
+                const bool relative = command.isLower();  // 命令是否为相对坐标。
+                const QStringList stubArgs =
+                    match.captured(2).trimmed().split(QStringLiteral(" "), Qt::SkipEmptyParts);  // stub 数值参数。
+                double arg1 = stubArgs.value(0).toDouble();  // 第一个数值参数。
+                double arg2 = stubArgs.size() > 1 ? stubArgs.value(1).toDouble() : 0.0;  // 第二个数值参数（M/L 使用）。
+                if (command == QLatin1Char('M') || command == QLatin1Char('m')) {
+                    stubCursor = relative && hasStubStart ? QPointF(stubCursor.x() + arg1, stubCursor.y() + arg2)
+                                                          : QPointF(arg1, arg2);
+                    stubStartPoint = stubCursor;
+                    hasStubStart = true;
+                } else if (command == QLatin1Char('L') || command == QLatin1Char('l')) {
+                    stubCursor = relative ? QPointF(stubCursor.x() + arg1, stubCursor.y() + arg2) : QPointF(arg1, arg2);
+                } else if (command == QLatin1Char('H')) {
+                    stubCursor.setX(arg1);
+                } else if (command == QLatin1Char('h')) {
+                    stubCursor.setX(stubCursor.x() + arg1);
+                } else if (command == QLatin1Char('V')) {
+                    stubCursor.setY(arg1);
+                } else if (command == QLatin1Char('v')) {
+                    stubCursor.setY(stubCursor.y() + arg1);
+                }
+            }
+            if (hasStubStart && stubStartPoint != stubCursor) {
+                const QPointF anchor(pin.settings.posX, pin.settings.posY);  // 引脚锚点（尖端）。
+                const double startDistance = QLineF(stubStartPoint, anchor).length();  // 起始端到锚点的距离。
+                const double endDistance = QLineF(stubCursor, anchor).length();  // 末端到锚点的距离。
+                // 真实符号的锚点与 stub 某一端重合；夹具等无关 stub 回退 rotation。
+                if (std::min(startDistance, endDistance) <= 1.0) {
+                    const bool startIsTip = startDistance <= endDistance;  // 起始端是否为尖端。
+                    const QPointF tip = startIsTip ? stubStartPoint : stubCursor;  // 尖端端点。
+                    const QPointF body = startIsTip ? stubCursor : stubStartPoint;  // 主体侧端点。
+                    const QPointF delta = tip - body;  // 主体侧指向尖端的向量。
+                    if (std::abs(delta.x()) >= std::abs(delta.y()))
+                        pir.direction = delta.x() >= 0.0 ? PinDirection::Right : PinDirection::Left;
+                    else
+                        pir.direction = delta.y() >= 0.0 ? PinDirection::Down : PinDirection::Up;
+                }
             }
             pir.electricalType = EasyedaPinTypeMap::toPinElectricalType(static_cast<int>(pin.settings.type));
 
