@@ -51,7 +51,7 @@ AltiumSchArc AltiumSymbolCurveConverter::convertArc(const IR::SymbolArcIR& arc) 
     altiumArc.radius = AltiumCoord::mmToRaw(radius);
     altiumArc.startAngle = std::atan2(arc.startPoint.y() - center.y(), arc.startPoint.x() - center.x()) * 180.0 / kPi;
     altiumArc.endAngle = std::atan2(arc.endPoint.y() - center.y(), arc.endPoint.x() - center.x()) * 180.0 / kPi;
-    altiumArc.lineWidth = AltiumCoord::lineWidthMmToIndex(arc.strokeWidth);
+    altiumArc.lineWidth = 1;  // Small 线宽，与主体边框一致。
     altiumArc.lineStyle = toAltiumLineStyle(arc.strokeStyle);
     altiumArc.color = toAltiumColor(arc.strokeColor);
     altiumArc.ownerPartId = toAltiumOwnerPartId(arc.partIndex);
@@ -65,15 +65,14 @@ AltiumSchArc AltiumSymbolCurveConverter::convertArc(const IR::SymbolArcIR& arc) 
  */
 AltiumSchPolygon AltiumSymbolCurveConverter::convertPolygon(const IR::SymbolPolygonIR& polygon) {
     AltiumSchPolygon altiumPolygon;  // 转换后的 Altium 多边形记录。
-    altiumPolygon.lineWidth = AltiumCoord::lineWidthMmToIndex(polygon.strokeWidth);
+    altiumPolygon.lineWidth = 1;  // Small 线宽，与主体边框一致。
     altiumPolygon.lineStyle = toAltiumLineStyle(polygon.strokeStyle);
     altiumPolygon.color = toAltiumColor(polygon.strokeColor);
     altiumPolygon.areaColor = polygon.isFilled ? toAltiumColor(polygon.fillColor) : 0xFFFFFF;
     altiumPolygon.isSolid = polygon.isFilled;
     altiumPolygon.ownerPartId = toAltiumOwnerPartId(polygon.partIndex);
     for (const QPointF& point : polygon.points)
-        altiumPolygon.vertices.append(
-            QPointF(AltiumCoord::mmToSchematicUnits(point.x()), AltiumCoord::mmToSchematicUnits(point.y())));
+        altiumPolygon.vertices.append(QPointF(AltiumCoord::mmToRaw(point.x()), AltiumCoord::mmToRaw(point.y())));
     return altiumPolygon;
 }
 
@@ -84,13 +83,12 @@ AltiumSchPolygon AltiumSymbolCurveConverter::convertPolygon(const IR::SymbolPoly
  */
 AltiumSchPolyline AltiumSymbolCurveConverter::convertPolyline(const IR::SymbolPolylineIR& polyline) {
     AltiumSchPolyline altiumPolyline;  // 转换后的 Altium 折线记录。
-    altiumPolyline.lineWidth = AltiumCoord::lineWidthMmToIndex(polyline.strokeWidth);
+    altiumPolyline.lineWidth = 1;  // Small 线宽，与主体边框一致。
     altiumPolyline.lineStyle = toAltiumLineStyle(polyline.strokeStyle);
     altiumPolyline.color = toAltiumColor(polyline.strokeColor);
     altiumPolyline.ownerPartId = toAltiumOwnerPartId(polyline.partIndex);
     for (const QPointF& point : polyline.points)
-        altiumPolyline.vertices.append(
-            QPointF(AltiumCoord::mmToSchematicUnits(point.x()), AltiumCoord::mmToSchematicUnits(point.y())));
+        altiumPolyline.vertices.append(QPointF(AltiumCoord::mmToRaw(point.x()), AltiumCoord::mmToRaw(point.y())));
     return altiumPolyline;
 }
 
@@ -101,13 +99,12 @@ AltiumSchPolyline AltiumSymbolCurveConverter::convertPolyline(const IR::SymbolPo
  */
 AltiumSchPath AltiumSymbolCurveConverter::convertPath(const IR::SymbolPathIR& path) {
     AltiumSchPath altiumPath;  // 转换后的 Altium 路径记录。
-    altiumPath.lineWidth = AltiumCoord::lineWidthMmToIndex(path.strokeWidth);
+    altiumPath.lineWidth = 1;  // Small 线宽，与主体边框一致。
     altiumPath.lineStyle = toAltiumLineStyle(path.strokeStyle);
     altiumPath.color = toAltiumColor(path.strokeColor);
     altiumPath.ownerPartId = toAltiumOwnerPartId(path.partIndex);
     for (const QPointF& point : path.points)
-        altiumPath.vertices.append(
-            QPointF(AltiumCoord::mmToSchematicUnits(point.x()), AltiumCoord::mmToSchematicUnits(point.y())));
+        altiumPath.vertices.append(QPointF(AltiumCoord::mmToRaw(point.x()), AltiumCoord::mmToRaw(point.y())));
     return altiumPath;
 }
 
@@ -118,12 +115,11 @@ AltiumSchPath AltiumSymbolCurveConverter::convertPath(const IR::SymbolPathIR& pa
  */
 AltiumSchBezier AltiumSymbolCurveConverter::convertBezier(const IR::SymbolBezierIR& bezier) {
     AltiumSchBezier altiumBezier;  // 转换后的 Altium Bézier 记录。
-    altiumBezier.lineWidth = AltiumCoord::lineWidthMmToIndex(bezier.strokeWidth);
+    altiumBezier.lineWidth = 1;  // Small 线宽，与主体边框一致。
     altiumBezier.color = toAltiumColor(bezier.strokeColor);
     altiumBezier.ownerPartId = toAltiumOwnerPartId(bezier.partIndex);
     for (const QPointF& point : bezier.controlPoints)
-        altiumBezier.controlPoints.append(
-            QPointF(AltiumCoord::mmToSchematicUnits(point.x()), AltiumCoord::mmToSchematicUnits(point.y())));
+        altiumBezier.controlPoints.append(QPointF(AltiumCoord::mmToRaw(point.x()), AltiumCoord::mmToRaw(point.y())));
     return altiumBezier;
 }
 
@@ -138,7 +134,7 @@ AltiumSchEllipse AltiumSymbolCurveConverter::convertEllipse(const IR::SymbolElli
     altiumEllipse.centerY = AltiumCoord::mmToRaw(ellipse.center.y());
     altiumEllipse.radiusX = AltiumCoord::mmToRaw(ellipse.radiusX);
     altiumEllipse.radiusY = AltiumCoord::mmToRaw(ellipse.radiusY);
-    altiumEllipse.lineWidth = AltiumCoord::lineWidthMmToIndex(ellipse.strokeWidth);
+    altiumEllipse.lineWidth = 1;  // Small 线宽，与主体边框一致。
     altiumEllipse.lineStyle = toAltiumLineStyle(ellipse.strokeStyle);
     altiumEllipse.color = toAltiumColor(ellipse.strokeColor);
     altiumEllipse.areaColor = ellipse.isFilled ? toAltiumColor(ellipse.fillColor) : 0xFFFFFF;
@@ -159,7 +155,7 @@ AltiumSchPie AltiumSymbolCurveConverter::convertPie(const IR::SymbolPieIR& pie) 
     altiumPie.radius = AltiumCoord::mmToRaw(finiteNonNegative(pie.radius));
     altiumPie.startAngle = pie.startAngle;
     altiumPie.endAngle = pie.endAngle;
-    altiumPie.lineWidth = AltiumCoord::lineWidthMmToIndex(pie.strokeWidth);
+    altiumPie.lineWidth = 1;  // Small 线宽，与主体边框一致。
     altiumPie.lineStyle = toAltiumLineStyle(pie.strokeStyle);
     altiumPie.color = toAltiumColor(pie.strokeColor);
     altiumPie.areaColor = pie.isFilled ? toAltiumColor(pie.fillColor) : 0xFFFFFF;
@@ -181,7 +177,7 @@ AltiumSchEllipticalArc AltiumSymbolCurveConverter::convertEllipticalArc(const IR
     altiumArc.radiusY = AltiumCoord::mmToRaw(finiteNonNegative(arc.radiusY));
     altiumArc.startAngle = arc.startAngle;
     altiumArc.endAngle = arc.endAngle;
-    altiumArc.lineWidth = AltiumCoord::lineWidthMmToIndex(arc.strokeWidth);
+    altiumArc.lineWidth = 1;  // Small 线宽，与主体边框一致。
     altiumArc.lineStyle = toAltiumLineStyle(arc.strokeStyle);
     altiumArc.color = toAltiumColor(arc.strokeColor);
     altiumArc.areaColor = arc.isFilled ? toAltiumColor(arc.fillColor) : 0xFFFFFF;

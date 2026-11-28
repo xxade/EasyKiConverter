@@ -92,7 +92,7 @@ void AltiumSchSymbolGeometryNormalizer::normalize(AltiumSchComponent& component)
         maxY = qMax(maxY, y);
     };
     const auto includeSchematicPoint = [&include](const QPointF& point) {
-        include(static_cast<int>(std::lround(point.x() * 1000.0)), static_cast<int>(std::lround(point.y() * 1000.0)));
+        include(static_cast<int>(std::lround(point.x())), static_cast<int>(std::lround(point.y())));
     };
     for (const auto& pin : component.pins) {
         include(pin.locationX, pin.locationY);
@@ -164,8 +164,6 @@ void AltiumSchSymbolGeometryNormalizer::normalize(AltiumSchComponent& component)
 
     // 对整个符号施加同一平移向量，所有图元的相对几何保持不变。
     const auto translateAll = [&](int dx, int dy) {
-        const int offsetPolyX = dx / 1000;  // 多边形坐标使用的 X 方向偏移。
-        const int offsetPolyY = dy / 1000;  // 多边形坐标使用的 Y 方向偏移。
         for (auto& pin : component.pins) {
             pin.locationX -= dx;
             pin.locationY -= dy;
@@ -206,16 +204,16 @@ void AltiumSchSymbolGeometryNormalizer::normalize(AltiumSchComponent& component)
         }
         for (auto& polygon : component.polygons)
             for (QPointF& point : polygon.vertices)
-                point = QPointF(point.x() - offsetPolyX, point.y() - offsetPolyY);
+                point = QPointF(point.x() - dx, point.y() - dy);
         for (auto& polyline : component.polylines)
             for (QPointF& point : polyline.vertices)
-                point = QPointF(point.x() - offsetPolyX, point.y() - offsetPolyY);
+                point = QPointF(point.x() - dx, point.y() - dy);
         for (auto& path : component.paths)
             for (QPointF& point : path.vertices)
-                point = QPointF(point.x() - offsetPolyX, point.y() - offsetPolyY);
+                point = QPointF(point.x() - dx, point.y() - dy);
         for (auto& bezier : component.beziers)
             for (QPointF& point : bezier.controlPoints)
-                point = QPointF(point.x() - offsetPolyX, point.y() - offsetPolyY);
+                point = QPointF(point.x() - dx, point.y() - dy);
         for (auto& ieee : component.ieeeSymbols) {
             ieee.locationX -= dx;
             ieee.locationY -= dy;
@@ -277,8 +275,7 @@ void AltiumSchSymbolGeometryNormalizer::normalize(AltiumSchComponent& component)
         graphicMaxY = qMax(graphicMaxY, y);
     };
     const auto includeGraphicPoint = [&includeGraphic](const QPointF& point) {
-        includeGraphic(static_cast<int>(std::lround(point.x() * 1000.0)),
-                       static_cast<int>(std::lround(point.y() * 1000.0)));
+        includeGraphic(static_cast<int>(std::lround(point.x())), static_cast<int>(std::lround(point.y())));
     };
     for (const auto& rect : component.rectangles) {
         includeGraphic(qMin(rect.locationX, rect.cornerX), qMin(rect.locationY, rect.cornerY));

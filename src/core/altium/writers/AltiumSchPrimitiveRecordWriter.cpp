@@ -138,8 +138,10 @@ void AltiumSchPrimitiveRecordWriter::writePolygon(AltiumBinaryWriter& writer, co
     params["LocationCount"] = QString::number(polygon.vertices.size());
     for (int i = 0; i < polygon.vertices.size(); ++i) {
         const int index = i + 1;  // Altium 多边形顶点编号。
-        const int32_t x = AltiumCoord::toSchematicUnits(static_cast<int>(polygon.vertices[i].x()));  // 顶点 X 坐标。
-        const int32_t y = AltiumCoord::toSchematicUnits(static_cast<int>(polygon.vertices[i].y()));  // 顶点 Y 坐标。
+        const int32_t x =
+            static_cast<int32_t>(AltiumCoord::toDxpInt(static_cast<int>(polygon.vertices[i].x())));  // 顶点 X 坐标。
+        const int32_t y =
+            static_cast<int32_t>(AltiumCoord::toDxpInt(static_cast<int>(polygon.vertices[i].y())));  // 顶点 Y 坐标。
         if (x != 0)
             params[QString("X%1").arg(index)] = QString::number(x);
         if (y != 0)
@@ -253,8 +255,11 @@ void AltiumSchPrimitiveRecordWriter::writePolyline(AltiumBinaryWriter& writer, c
     params["LocationCount"] = QString::number(polyline.vertices.size());
     for (int i = 0; i < polyline.vertices.size(); ++i) {
         const int index = i + 1;  // Altium 折线顶点编号。
-        const int32_t x = AltiumCoord::toSchematicUnits(static_cast<int>(polyline.vertices[i].x()));  // 顶点 X 坐标。
-        const int32_t y = AltiumCoord::toSchematicUnits(static_cast<int>(polyline.vertices[i].y()));  // 顶点 Y 坐标。
+        // 顶点与引脚/矩形共用 mil 坐标单位（raw / 100000，对称四舍五入）。
+        const int32_t x =
+            static_cast<int32_t>(AltiumCoord::toDxpInt(static_cast<int>(polyline.vertices[i].x())));  // 顶点 X 坐标。
+        const int32_t y =
+            static_cast<int32_t>(AltiumCoord::toDxpInt(static_cast<int>(polyline.vertices[i].y())));  // 顶点 Y 坐标。
         if (x != 0)
             params[QString("X%1").arg(index)] = QString::number(x);
         if (y != 0)
@@ -297,10 +302,10 @@ void AltiumSchPrimitiveRecordWriter::writeBezier(AltiumBinaryWriter& writer, con
     m_owner.addColorParam(params, "Color", bezier.color);
     params["LocationCount"] = "4";
     for (int i = 0; i < 4; ++i) {
-        const int32_t x =
-            AltiumCoord::toSchematicUnits(static_cast<int>(bezier.controlPoints[i].x()));  // 控制点 X 坐标。
-        const int32_t y =
-            AltiumCoord::toSchematicUnits(static_cast<int>(bezier.controlPoints[i].y()));  // 控制点 Y 坐标。
+        const int32_t x = static_cast<int32_t>(
+            AltiumCoord::toDxpInt(static_cast<int>(bezier.controlPoints[i].x())));  // 控制点 X 坐标。
+        const int32_t y = static_cast<int32_t>(
+            AltiumCoord::toDxpInt(static_cast<int>(bezier.controlPoints[i].y())));  // 控制点 Y 坐标。
         if (x != 0)
             params[QString("X%1").arg(i + 1)] = QString::number(x);
         if (y != 0)
