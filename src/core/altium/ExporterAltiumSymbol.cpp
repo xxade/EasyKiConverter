@@ -59,6 +59,13 @@ QString toAltiumLatin1(const QString& value) {
             case 0x03BC:
                 folded += QChar(0x00B5);  // 希腊 μ → Latin-1 微符号 µ。
                 break;
+            case 0x2103:
+                folded += QString::fromLatin1("°C");  // ℃ → Latin-1 度符号 + C。
+                break;
+            case 0x03A9:
+            case 0x2126:
+                folded += QLatin1String("Ohm");  // 希腊 Ω 与 Ohm 符号 → ASCII Ohm。
+                break;
             default:
                 folded += c;
                 break;

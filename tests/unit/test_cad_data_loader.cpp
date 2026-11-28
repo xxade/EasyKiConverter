@@ -150,6 +150,48 @@ private slots:
         QCOMPARE(result.errorMessage, QStringLiteral("Failed to parse CAD response JSON"));
     }
 
+    /**
+     * @brief 验证 LCSC 页面 JSON-LD 英文描述被注入到解析结果的 description。
+     */
+    void fetchAndParseCadDataInjectsLcscEnglishDescription() {
+        // mock：测试用模拟对象。
+        MockNetworkClient mock;
+        // componentId：测试使用的元器件标识或名称。
+        const QString componentId = QStringLiteral("C23186");
+        mock.addJsonResponse(componentUrl(componentId),
+                             responseWithResult(readCadFixture(QStringLiteral("cad_basic"))));
+        const QByteArray html = R"(<html><head>
+            <script type="application/ld+json">{"@type":"Product",
+             "description":"10kΩ 63mW Thick Film Resistor ±1% 0402 Chip Resistor - Surface Mount RoHS"}</script>
+            </head><body></body></html>)";
+        mock.addResponse(QStringLiteral("https://www.lcsc.com/product-detail/%1.html").arg(componentId), html);
+
+        // result：测试得到的实际结果数据。
+        const CadFetchTaskResult result = CadDataLoader::fetchAndParseCadData(componentId, &mock);
+
+        QVERIFY(result.success);
+        QCOMPARE(result.parsed.componentData.symbolData()->info().description,
+                 QStringLiteral("10kΩ 63mW Thick Film Resistor ±1% 0402 Chip Resistor - Surface Mount RoHS"));
+    }
+
+    /**
+     * @brief 验证 LCSC 页面获取失败不影响 CAD 数据解析主流程。
+     */
+    void fetchAndParseCadDataSurvivesMissingProductPage() {
+        // mock：测试用模拟对象（未注册 LCSC 页面响应）。
+        MockNetworkClient mock;
+        // componentId：测试使用的元器件标识或名称。
+        const QString componentId = QStringLiteral("C23186");
+        mock.addJsonResponse(componentUrl(componentId),
+                             responseWithResult(readCadFixture(QStringLiteral("cad_basic"))));
+
+        // result：测试得到的实际结果数据。
+        const CadFetchTaskResult result = CadDataLoader::fetchAndParseCadData(componentId, &mock);
+
+        QVERIFY(result.success);
+        QVERIFY(result.parsed.componentData.symbolData());
+    }
+
 private:
     /**
      * @brief 验证 componentUrl 测试场景。

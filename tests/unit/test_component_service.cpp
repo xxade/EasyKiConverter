@@ -292,6 +292,35 @@ private slots:
     }
 
     /**
+     * @brief 验证产品详情页面解析器提取 JSON-LD 英文描述与数据手册地址。
+     */
+    void testLcscProductParserExtractsJsonLdDescription() {
+        // moc 不支持 raw string 中的 `//`，改用转义字符串字面量构造页面 HTML。
+        const QByteArray html = QByteArrayLiteral(
+            "<html><head>"
+            "<script type=\"application/ld+json\">{\"@type\":\"BreadcrumbList\",\"items\":[\"a\"]}</script>"
+            "<script type=\"application/ld+json\">{\"@type\":\"Product\",\"name\":\"YAGEO RC0402FR-1310KP\","
+            "\"description\":\"10kΩ 63mW Thick Film Resistor ±1% 0402 Chip Resistor - Surface Mount RoHS\","
+            "\"subjectOf\":{\"@type\":\"DigitalDocument\",\"url\":\"https://datasheet.lcsc.com/datasheet/pdf/x.pdf\"}}"
+            "</script></head><body></body></html>");
+
+        // product：测试用产品数据。
+        const auto product = LcscProductParser::parseProductPage(html);
+        QVERIFY(product.has_value());
+        QCOMPARE(product->description,
+                 QStringLiteral("10kΩ 63mW Thick Film Resistor ±1% 0402 Chip Resistor - Surface Mount RoHS"));
+        QCOMPARE(product->datasheetUrl, QStringLiteral("https://datasheet.lcsc.com/datasheet/pdf/x.pdf"));
+    }
+
+    /**
+     * @brief 验证没有 JSON-LD Product 结构时页面解析器返回空值。
+     */
+    void testLcscProductParserRejectsPageWithoutProductJsonLd() {
+        QVERIFY(!LcscProductParser::parseProductPage(QByteArray("<html><head></head><body>no json</body></html>"))
+                     .has_value());
+    }
+
+    /**
      * @brief 验证取消缓存加载后不会重新创建获取状态。
      */
     void testCancelledCacheLoadDoesNotRecreateFetchingEntry() {
