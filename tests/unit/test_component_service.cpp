@@ -318,6 +318,11 @@ private slots:
     void testLcscProductParserRejectsPageWithoutProductJsonLd() {
         QVERIFY(!LcscProductParser::parseProductPage(QByteArray("<html><head></head><body>no json</body></html>"))
                      .has_value());
+        // 数值序列化残渣（nan）不能作为元件描述。
+        const QByteArray nanPage = QByteArrayLiteral(
+            "<script type=\"application/ld+json\">"
+            "{\"@type\":\"Product\",\"description\":\"nan\"}</script>");
+        QVERIFY(!LcscProductParser::parseProductPage(nanPage).has_value());
     }
 
     /**

@@ -158,7 +158,15 @@ std::optional<LcscProductInfo> LcscProductParser::parse(const QString& component
 bool fillFromJsonLdProduct(const QJsonObject& product, LcscProductInfo* info) {
     // 读取 JSON-LD 描述：LCSC 页面对外展示英文规格短语，可直接用作元件描述。
     info->description = product.value(QStringLiteral("description")).toString().trimmed();
-    if (info->description.isEmpty()) {
+    // 部分页面的描述字段是序列化残渣（nan/inf 等数值序列化失败产物），视为无效。
+    static const QStringList invalidValues = {QStringLiteral("nan"),
+                                              QStringLiteral("NaN"),
+                                              QStringLiteral("inf"),
+                                              QStringLiteral("Infinity"),
+                                              QStringLiteral("null"),
+                                              QStringLiteral("undefined"),
+                                              QStringLiteral("-")};
+    if (info->description.isEmpty() || invalidValues.contains(info->description, Qt::CaseInsensitive)) {
         return false;
     }
 
