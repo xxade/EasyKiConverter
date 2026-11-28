@@ -49,8 +49,17 @@ AltiumSchArc AltiumSymbolCurveConverter::convertArc(const IR::SymbolArcIR& arc) 
     altiumArc.centerX = AltiumCoord::mmToRaw(center.x());
     altiumArc.centerY = AltiumCoord::mmToRaw(center.y());
     altiumArc.radius = AltiumCoord::mmToRaw(radius);
-    altiumArc.startAngle = std::atan2(arc.startPoint.y() - center.y(), arc.startPoint.x() - center.x()) * 180.0 / kPi;
-    altiumArc.endAngle = std::atan2(arc.endPoint.y() - center.y(), arc.endPoint.x() - center.x()) * 180.0 / kPi;
+    const double startAngle =
+        std::atan2(arc.startPoint.y() - center.y(), arc.startPoint.x() - center.x()) * 180.0 / kPi;
+    const double endAngle = std::atan2(arc.endPoint.y() - center.y(), arc.endPoint.x() - center.x()) * 180.0 / kPi;
+    // Altium 弧线从 StartAngle 逆时针绘制到 EndAngle。EasyEDA 画布 Y 轴向下，翻转后弧线走向
+    // 取反；用中点判断应取哪段弧：中点不在逆时针路径上时交换起止角度。
+    const double midAngle = std::atan2(arc.midPoint.y() - center.y(), arc.midPoint.x() - center.x()) * 180.0 / kPi;
+    const double sweepTo = std::fmod(endAngle - startAngle + 360.0, 360.0);  // 逆时针到终点的扫掠角。
+    const double sweepMid = std::fmod(midAngle - startAngle + 360.0, 360.0);  // 逆时针到中点的扫掠角。
+    const bool swapAngles = sweepMid > sweepTo;
+    altiumArc.startAngle = swapAngles ? endAngle : startAngle;
+    altiumArc.endAngle = swapAngles ? startAngle : endAngle;
     altiumArc.lineWidth = 1;  // Small 线宽，与主体边框一致。
     altiumArc.lineStyle = toAltiumLineStyle(arc.strokeStyle);
     altiumArc.color = toAltiumColor(arc.strokeColor);
