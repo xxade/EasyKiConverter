@@ -78,40 +78,16 @@ QString toAltiumLatin1(const QString& value) {
 /**
  * @brief 将符号整理为 Altium 原生样式。
  * @details Altium 主体矩形只由 EasyEDA 原始矩形图元映射产生：源符号没有矩形图元时
- *          不生成主体矩形；源矩形统一重绘为主体样式（边框 #800000、填充 #FFFFB0、
- *          Border=Small）。独立的引脚标签文本被丢弃（名称和编号由引脚记录内置承载），
- *          其余图形统一重绘为蓝色 #0000F5。
+ *          不生成主体矩形；主体矩形重绘为 Altium 主体样式（边框 #800000、填充 #FFFFB0、
+ *          Border=Small）。简单被动元件的细矩形（任一边 < 100mil）是符号图形而非元件主体，
+ *          重绘为蓝色轮廓 #0000F5 并取消填充，与其余蓝色图形一致。独立的引脚标签文本被
+ *          丢弃（名称和编号由引脚记录内置承载），其余图形统一重绘为蓝色 #0000F5。
  * @param component 待整理的 Altium 符号组件。
  */
 void applyAltiumSymbolStyle(AltiumSchComponent& component) {
-    // 矩形/圆角矩形与 EasyEDA 源矩形一一对应：统一重绘为 Altium 主体样式；
-    // 源符号没有矩形图元时不生成任何主体矩形。
-    const uint32_t borderBrown =
-        AltiumSymbolConversionUtils::toAltiumColor(QColor(0x80, 0x00, 0x00));  // 主体边框颜色。
-    const uint32_t bodyFill = AltiumSymbolConversionUtils::toAltiumColor(QColor(0xFF, 0xFF, 0xB0));  // 主体填充颜色。
-    for (auto& rect : component.rectangles) {
-        rect.lineWidth = 1;  // Small 线宽。
-        rect.lineStyle = 0;
-        rect.color = borderBrown;
-        rect.areaColor = bodyFill;
-        rect.isSolid = true;
-    }
-    for (auto& rect : component.roundRectangles) {
-        rect.lineWidth = 1;  // Small 线宽。
-        rect.lineStyle = 0;
-        rect.color = borderBrown;
-        rect.areaColor = bodyFill;
-        rect.isSolid = true;
-    }
-
-    // 符号没有主体矩形时同样隐藏引脚名称：无主体意味着纯图形符号，引脚只保留编号。
-    if (component.rectangles.isEmpty() && component.roundRectangles.isEmpty()) {
-        for (auto& pin : component.pins)
-            pin.showName = false;
-    }
-
-    // 简单被动元件（电阻/电容/电感/晶振/保险丝）隐藏引脚编号：1/2 编号不携带语义，徒增视觉噪声；
-    // 引脚编号电气上仍保留，ERC 不受影响。判据：恰好 2 引脚、无语义名称、分类命中白名单。
+    // 简单被动元件（电阻/电容/电感/晶振/保险丝）判据：恰好 2 引脚、无语义名称、分类命中白名单。
+    // 用途：隐藏引脚编号（1/2 编号不携带语义，编号电气上仍保留，ERC 不受影响）；
+    // 并把其细矩形按图形重绘。
     static const QRegularExpression passiveCategoryPattern(
         QStringLiteral("Resistor|Capacitor|Inductor|Crystal|Fuse"),
         QRegularExpression::CaseInsensitiveOption);  // 被动元件分类白名单。
@@ -126,6 +102,59 @@ void applyAltiumSymbolStyle(AltiumSchComponent& component) {
     if (simplePassive) {
         for (auto& pin : component.pins)
             pin.showDesignator = false;
+    }
+
+    // 矩形/圆角矩形与 EasyEDA 源矩形一一对应：主体矩形重绘为 Altium 主体样式；
+    // 源符号没有矩形图元时不生成任何主体矩形。
+    const uint32_t borderBrown =
+        AltiumSymbolConversionUtils::toAltiumColor(QColor(0x80, 0x00, 0x00));  // 主体边框颜色。
+    const uint32_t bodyFill = AltiumSymbolConversionUtils::toAltiumColor(QColor(0xFF, 0xFF, 0xB0));  // 主体填充颜色。
+    const uint32_t graphicBlue =
+        AltiumSymbolConversionUtils::toAltiumColor(QColor(0x00, 0x00, 0xF5));  // 图形轮廓颜色。
+    constexpr int thinSideLimitRaw = 1000000;  // 100mil 的原始单位值；更小的矩形视为符号图形。
+    auto thinGraphic = [simplePassive, thinSideLimitRaw](
+                           const int locationX, const int locationY, const int cornerX, const int cornerY) {
+        const int width = std::abs(cornerX - locationX);  // 矩形宽度（原始单位）。
+        const int height = std::abs(cornerY - locationY);  // 矩形高度（原始单位）。
+        return simplePassive && (width < thinSideLimitRaw || height < thinSideLimitRaw);
+    };
+    for (auto& rect : component.rectangles) {
+        rect.lineWidth = 1;  // Small 线宽。
+        rect.lineStyle = 0;
+        if (thinGraphic(rect.locationX, rect.locationY, rect.cornerX, rect.cornerY)) {
+            rect.color = graphicBlue;
+            rect.areaColor = 0xFFFFFF;  // 图形轮廓不保留填充色；写入器不输出默认白色。
+            rect.isSolid = false;  // 图形轮廓不填充。
+            continue;
+        }
+        rect.color = borderBrown;
+        rect.areaColor = bodyFill;
+        rect.isSolid = true;
+    }
+    for (auto& rect : component.roundRectangles) {
+        rect.lineWidth = 1;  // Small 线宽。
+        rect.lineStyle = 0;
+        if (thinGraphic(rect.locationX, rect.locationY, rect.cornerX, rect.cornerY)) {
+            rect.color = graphicBlue;
+            rect.areaColor = 0xFFFFFF;  // 图形轮廓不保留填充色；写入器不输出默认白色。
+            rect.isSolid = false;  // 图形轮廓不填充。
+            continue;
+        }
+        rect.color = borderBrown;
+        rect.areaColor = bodyFill;
+        rect.isSolid = true;
+    }
+
+    // 符号没有主体矩形时同样隐藏引脚名称：无主体意味着纯图形符号，引脚只保留编号。
+    const bool hasBody = std::any_of(component.rectangles.begin(),
+                                     component.rectangles.end(),
+                                     [](const AltiumSchRectangle& rect) { return rect.isSolid; }) ||
+                         std::any_of(component.roundRectangles.begin(),
+                                     component.roundRectangles.end(),
+                                     [](const AltiumSchRoundRectangle& rect) { return rect.isSolid; });
+    if (!hasBody) {
+        for (auto& pin : component.pins)
+            pin.showName = false;
     }
 
     // 独立引脚标签/回退编号文本被丢弃：编号已并入引脚记录。

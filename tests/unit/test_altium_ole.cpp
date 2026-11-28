@@ -619,6 +619,84 @@ private slots:
     }
 
     /**
+     * @brief 验证简单被动元件的细矩形重绘为蓝色无填充轮廓，非被动元件保持主体填充。
+     * @details 电阻（2 引脚、Resistors 分类）的 20×8mil 矩形应写入蓝色 Color 且无 IsSolid；
+     *          MOSFET 的 50×40mil 矩形保持主体样式（AreaColor + IsSolid=T）。
+     */
+    void passiveSymbolThinRectangleBecomesBlueOutline() {
+        auto makeNumberedPin =
+            [](const QString& name, const QString& designator, double x, IR::PinDirection direction) {
+                IR::SymbolPinIR pin;
+                pin.name = name;
+                pin.designator = designator;
+                pin.position = QPointF(x, 0.0);
+                pin.direction = direction;
+                pin.length = 2.54;
+                return pin;
+            };
+        auto makeRect = [](double widthMil, double heightMil) {
+            IR::SymbolRectangleIR rect;
+            const double width = widthMil * 0.0254;  // 矩形宽度（mm）。
+            const double height = heightMil * 0.0254;  // 矩形高度（mm）。
+            rect.x0 = -width / 2.0;
+            rect.y0 = -height / 2.0;
+            rect.x1 = width / 2.0;
+            rect.y1 = height / 2.0;
+            return rect;
+        };
+
+        // resistor：测试用被动元件符号（细矩形为图形）。
+        IR::SymbolComponentIR resistor;
+        resistor.name = QStringLiteral("PASSIVE_RECT");
+        resistor.tags = {QStringLiteral("Resistors")};
+        resistor.pins = {makeNumberedPin(QStringLiteral("1"), QStringLiteral("1"), -2.54, IR::PinDirection::Left),
+                         makeNumberedPin(QStringLiteral("2"), QStringLiteral("2"), 2.54, IR::PinDirection::Right)};
+        resistor.rectangles.append(makeRect(20.0, 8.0));  // 电阻图形矩形（20×8mil）。
+        // 带填充的细矩形（模拟电容极板）也应去掉填充色。
+        IR::SymbolRectangleIR plate;
+        plate.x0 = -1.27;
+        plate.y0 = -0.0254;
+        plate.x1 = 1.27;
+        plate.y1 = 0.0254;
+        plate.fillColor = QColor(0x8D, 0x23, 0x23);
+        plate.isFilled = true;
+        resistor.rectangles.append(plate);
+
+        // mosfet：测试用非被动元件符号（细矩形仍为主体）。
+        IR::SymbolComponentIR mosfet;
+        mosfet.name = QStringLiteral("BODY_RECT");
+        mosfet.tags = {QStringLiteral("MOSFETs")};
+        mosfet.pins = {makeNumberedPin(QStringLiteral("G"), QStringLiteral("1"), -2.54, IR::PinDirection::Left),
+                       makeNumberedPin(QStringLiteral("D"), QStringLiteral("3"), 0.0, IR::PinDirection::Up),
+                       makeNumberedPin(QStringLiteral("S"), QStringLiteral("2"), 0.0, IR::PinDirection::Down)};
+        mosfet.rectangles.append(makeRect(50.0, 40.0));  // MOSFET 主体矩形（50×40mil）。
+
+        // tempDir：测试使用的文件系统路径。
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        // libraryPath：测试使用的文件系统路径。
+        const QString libraryPath = tempDir.filePath(QStringLiteral("thin-rect.SchLib"));
+        // exporter：负责生成测试输出的导出器实例。
+        ExporterAltiumSymbol exporter;
+        QVERIFY(
+            exporter.exportSymbolLibrary({resistor, mosfet}, QStringLiteral("thin-rect"), libraryPath, false, false));
+
+        // resistorData：测试使用的文本或数据内容。
+        QByteArray resistorData;
+        QVERIFY(readCfbStream(libraryPath, QStringLiteral("PASSIVE_RECT/Data"), resistorData));
+        // 蓝色 #0000F5 存储为 (B<<16)|(G<<8)|R = 0xF50000；图形矩形不写 AreaColor/IsSolid。
+        QVERIFY(resistorData.contains("Color=16056320"));
+        QVERIFY(!resistorData.contains("IsSolid=T"));
+        QVERIFY(!resistorData.contains("AreaColor="));
+
+        // mosfetData：测试使用的文本或数据内容。
+        QByteArray mosfetData;
+        QVERIFY(readCfbStream(libraryPath, QStringLiteral("BODY_RECT/Data"), mosfetData));
+        QVERIFY(mosfetData.contains("IsSolid=T"));
+        QVERIFY(mosfetData.contains("AreaColor=11599871"));
+    }
+
+    /**
      * @brief 验证简单被动元件隐藏引脚编号显示位，非被动元件保持编号。
      * @details 电阻（2 引脚、分类 Resistors）的 conglomerate 位 0x10 应清除；
      *          MOSFET（3 引脚、语义名称）保持显示编号。
