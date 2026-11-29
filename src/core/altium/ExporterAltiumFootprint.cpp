@@ -258,9 +258,9 @@ AltiumPcbComponent ExporterAltiumFootprint::convertFootprint(const IR::Footprint
     const double padCenterX = padsValid ? (padMinX + padMaxX) / 2.0 : 0.0;
     const double padCenterY = padsValid ? (padMinY + padMaxY) / 2.0 : 0.0;
     // 通孔封装判定（与 generateComponentBody 的 DZ 规则同一条件）：EasyEDA 的 THT
-    // 模型按封装坐标系（画布减原点）authored，引脚/安装柱与 holes 焊盘坐标天然对应，
+    // 模型按封装坐标系（画布减原点）authored，引脚/安装柱与孔位坐标天然对应，
     // XY 放置补偿取 0 即让引脚直接落入孔位；按焊盘/网格中心补偿反而会把引脚推出孔。
-    bool hasThroughHolePad = false;  // 是否含通孔焊盘。
+    bool hasThroughHolePad = false;  // 是否含通孔焊盘或机械孔。
     for (const IR::FootprintPadIR& pad : data.pads) {
         if (pad.holeSize > 0.2)
             hasThroughHolePad = true;
