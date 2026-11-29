@@ -43,7 +43,7 @@ static QByteArray normalizeStepHeader(const QByteArray& step) {
 namespace EasyKiConverter {
 
 static bool stepVertexBounds(const QByteArray& step, double* minX, double* maxX, double* minY, double* maxY,
-                             double* minZ, double* maxZ);
+                             double* minZ, double* maxZ, double* legCenterX = nullptr, double* legCenterY = nullptr);
 
 namespace {
 
@@ -258,21 +258,53 @@ AltiumPcbComponent ExporterAltiumFootprint::convertFootprint(const IR::Footprint
     const double padCenterX = padsValid ? (padMinX + padMaxX) / 2.0 : 0.0;
     const double padCenterY = padsValid ? (padMinY + padMaxY) / 2.0 : 0.0;
     // 通孔封装判定（与 generateComponentBody 的 DZ 规则同一条件）：EasyEDA 的 THT
-    // 模型按封装坐标系（画布减原点）authored，引脚/安装柱与孔位坐标天然对应，
-    // XY 放置补偿取 0 即让引脚直接落入孔位；按焊盘/网格中心补偿反而会把引脚推出孔。
+    // 模型按封装坐标系 authored，焊接脚/安装柱应与安装孔（最大钻孔的焊盘）对齐。
+    // EasyEDA 自身 authoring 中两者有 ±10mil 量级偏差，故 XY 放置取
+    // 「安装孔中心 − 模型最低顶点（脚尖）中心」（见下方模型放置）。
     bool hasThroughHolePad = false;  // 是否含通孔焊盘或机械孔。
+    double mountHoleMinX = 0.0, mountHoleMaxX = 0.0, mountHoleMinY = 0.0, mountHoleMaxY = 0.0;  // 安装孔包围盒（画布绝对毫米）。
+    double mountHoleMaxDrill = 0.0;  // 最大钻孔直径（毫米），安装孔判定。
     for (const IR::FootprintPadIR& pad : data.pads) {
-        if (pad.holeSize > 0.2)
+        if (pad.holeSize > 0.2) {
             hasThroughHolePad = true;
+            if (pad.holeSize >= mountHoleMaxDrill) {
+                if (pad.holeSize > mountHoleMaxDrill) {
+                    mountHoleMaxDrill = pad.holeSize;
+                    mountHoleMinX = mountHoleMaxX = pad.position.x();
+                    mountHoleMinY = mountHoleMaxY = pad.position.y();
+                } else {
+                    mountHoleMinX = qMin(mountHoleMinX, pad.position.x());
+                    mountHoleMaxX = qMax(mountHoleMaxX, pad.position.x());
+                    mountHoleMinY = qMin(mountHoleMinY, pad.position.y());
+                    mountHoleMaxY = qMax(mountHoleMaxY, pad.position.y());
+                }
+            }
+        }
     }
     for (const IR::FootprintHoleIR& hole : data.holes) {
-        if (hole.radius * 2.0 > 0.2)
+        if (hole.radius * 2.0 > 0.2) {
             hasThroughHolePad = true;
+            if (hole.radius * 2.0 >= mountHoleMaxDrill) {
+                if (hole.radius * 2.0 > mountHoleMaxDrill) {
+                    mountHoleMaxDrill = hole.radius * 2.0;
+                    mountHoleMinX = mountHoleMaxX = hole.center.x();
+                    mountHoleMinY = mountHoleMaxY = hole.center.y();
+                } else {
+                    mountHoleMinX = qMin(mountHoleMinX, hole.center.x());
+                    mountHoleMaxX = qMax(mountHoleMaxX, hole.center.x());
+                    mountHoleMinY = qMin(mountHoleMinY, hole.center.y());
+                    mountHoleMaxY = qMax(mountHoleMaxY, hole.center.y());
+                }
+            }
+        }
     }
+    // 安装孔中心相对图元包围盒中心（画布坐标）；Altium Y 镜像后为 (dx, -dy)。
+    constexpr double rawUnitsPerMm = 10000.0 / 0.0254;  // 原始单位/毫米。
+    const double mountHoleRelX = mountHoleMaxDrill > 0.2 ? (mountHoleMinX + mountHoleMaxX) / 2.0 - centerRawX / rawUnitsPerMm : 0.0;
+    const double mountHoleRelY = mountHoleMaxDrill > 0.2 ? (mountHoleMinY + mountHoleMaxY) / 2.0 - centerRawY / rawUnitsPerMm : 0.0;
     // 焊盘中心相对图元中心的偏移仅在小于阈值时补偿：超过阈值的封装（连接器安装脚、
     // 不对称引脚排等）的焊盘包围盒中心远离本体，按 KiCad 语义直接以网格中心对齐原点。
     constexpr double padCenterCompensationLimitMm = 0.6;  // 毫米；焊盘中心补偿上限。
-    constexpr double rawUnitsPerMm = 10000.0 / 0.0254;  // 原始单位/毫米。
     const double padOffsetX = hasThroughHolePad
                                  ? 0.0
                                  : qBound(-padCenterCompensationLimitMm,
@@ -303,13 +335,21 @@ AltiumPcbComponent ExporterAltiumFootprint::convertFootprint(const IR::Footprint
                 // stepOffset 不使用：它由共享的几何中心计算得出，会被 SolidWorks
                 // 构造几何的大坐标顶点污染；EasyEDA 的 translation 也不作用于 STEP。
                 double bMinX = 0.0, bMaxX = 0.0, bMinY = 0.0, bMaxY = 0.0, bMinZ = 0.0, bMaxZ = 0.0;
-                const bool boundsOk = stepVertexBounds(model.stepData, &bMinX, &bMaxX, &bMinY, &bMaxY, &bMinZ, &bMaxZ);
-                // 通孔封装不做网格中心对齐（见上方 padOffset 注释），模型保持原始坐标。
-                const double meshCenterX = boundsOk && !hasThroughHolePad ? (bMinX + bMaxX) / 2.0 : 0.0;
-                const double meshCenterY = boundsOk && !hasThroughHolePad ? (bMinY + bMaxY) / 2.0 : 0.0;
-                model.x = AltiumCoord::mmToRaw(padOffsetX) - AltiumCoord::mmToRaw(meshCenterX);
-                // Y：画布偏移镜像后取负。
-                model.y = AltiumCoord::mmToRaw(-padOffsetY) - AltiumCoord::mmToRaw(meshCenterY);
+                double legX = 0.0, legY = 0.0;  // 最低顶点（脚尖）中心（毫米，模型原始坐标）。
+                const bool boundsOk = stepVertexBounds(model.stepData, &bMinX, &bMaxX, &bMinY, &bMaxY, &bMinZ, &bMaxZ, &legX, &legY);
+                if (hasThroughHolePad) {
+                    // 通孔封装：安装孔（最大钻孔焊盘/机械孔）中心对齐模型脚尖（最低
+                    // 顶点）中心，消除 EasyEDA authoring 中模型与孔位的 ±10mil 偏差。
+                    model.x = AltiumCoord::mmToRaw(mountHoleRelX) - AltiumCoord::mmToRaw(legX);
+                    // Y：画布偏移镜像后取负，脚尖中心同向补偿（XY = 孔中心 − 脚尖中心）。
+                    model.y = AltiumCoord::mmToRaw(-mountHoleRelY) - AltiumCoord::mmToRaw(legY);
+                } else {
+                    const double meshCenterX = boundsOk ? (bMinX + bMaxX) / 2.0 : 0.0;
+                    const double meshCenterY = boundsOk ? (bMinY + bMaxY) / 2.0 : 0.0;
+                    model.x = AltiumCoord::mmToRaw(padOffsetX) - AltiumCoord::mmToRaw(meshCenterX);
+                    // Y：画布偏移镜像后取负。
+                    model.y = AltiumCoord::mmToRaw(-padOffsetY) - AltiumCoord::mmToRaw(meshCenterY);
+                }
                 component.models.append(model);
             }
         }
@@ -557,7 +597,7 @@ void ExporterAltiumFootprint::centerComponent(AltiumPcbComponent& component) {
  * @return 成功提取到至少一个顶点时返回 true。
  */
 static bool stepVertexBounds(const QByteArray& step, double* minX, double* maxX, double* minY, double* maxY,
-                             double* minZ, double* maxZ) {
+                             double* minZ, double* maxZ, double* legCenterX, double* legCenterY) {
     constexpr double outlierLimit = 100.0;  // 毫米；超出此值的坐标视为导出器伪影（占位“无限远”点），忽略。
     struct StepPoint3 {
         double x;
@@ -588,12 +628,14 @@ static bool stepVertexBounds(const QByteArray& step, double* minX, double* maxX,
     double loY = 0.0, hiY = 0.0;  // Y 上下界。
     double loZ = 0.0, hiZ = 0.0;  // Z 上下界。
     bool found = false;  // 是否提取到有效顶点。
+    QVector<StepPoint3> vertices;  // 有效几何顶点（用于最低点中心计算）。
     auto vpIt = vpRe.globalMatch(QString::fromLatin1(step));
     while (vpIt.hasNext()) {
         const auto match = vpIt.next();
         const auto point = points.value(match.captured(1).toInt(), {0.0, 0.0, 0.0});
         if (qAbs(point.x) > outlierLimit || qAbs(point.y) > outlierLimit || qAbs(point.z) > outlierLimit)
             continue;  // 伪影点不参与包围盒。
+        vertices.append(point);
         if (!found) {
             loX = hiX = point.x;
             loY = hiY = point.y;
@@ -615,6 +657,21 @@ static bool stepVertexBounds(const QByteArray& step, double* minX, double* maxX,
         *maxY = hiY;
         *minZ = loZ;
         *maxZ = hiZ;
+        if (legCenterX && legCenterY) {
+            // 最低顶点（引脚/安装柱尖端，Z 贴近底面）的 XY 中心：通孔元件的
+            // 焊接脚/安装柱应与安装孔对齐，此中心给出模型侧的脚位坐标。
+            double sumX = 0.0, sumY = 0.0;
+            int count = 0;
+            for (const auto& point : vertices) {
+                if (point.z <= loZ + 0.05) {
+                    sumX += point.x;
+                    sumY += point.y;
+                    ++count;
+                }
+            }
+            *legCenterX = count > 0 ? sumX / count : 0.0;
+            *legCenterY = count > 0 ? sumY / count : 0.0;
+        }
     }
     return found;
 }
