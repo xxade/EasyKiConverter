@@ -414,16 +414,19 @@ inline SymbolComponentIR toSymbolIR(const SymbolData& data) {
             })));
         int partIdx = 0;  // 非公共部件的递增索引。
         for (const auto& part : data.parts()) {
-            // 图形使用 part 的显式原点（通常为 0,0）
-            const double gox = part.originX;  // 当前部件图形原点 X。
-            const double goy = part.originY;  // 当前部件图形原点 Y。
+            // 多部件符号中每个部件自带逻辑原点（EasyEDA head 坐标，即该部件图形的
+            // 锚点）。引脚与图形必须使用同一原点折算：部件图形围绕原点居中，
+            // 引脚热点对准图形边缘，两者分别折算会产生部件内部错位。
+            const double gox = part.originX;  // 当前部件统一折算原点 X。
+            const double goy = part.originY;  // 当前部件统一折算原点 Y。
 
-            // 引脚使用 part 的几何边界框原点（与旧代码的 calculatePartBBox 一致）
-            double pox = part.originX;  // 当前部件引脚原点 X。
-            double poy = part.originY;  // 当前部件引脚原点 Y。
-            {
-                double minX = part.originX;  // 引脚/图形边界最小 X。
-                double minY = part.originY;  // 引脚/图形边界最小 Y。
+            // 缺少逻辑原点（未设置 head 坐标）的部件回退到几何边界框原点，
+            // 保证坐标从 0 起算；图形仍按显式原点折算，保持兼容格式。
+            double pox = gox;  // 当前部件引脚折算原点 X。
+            double poy = goy;  // 当前部件引脚折算原点 Y。
+            if (!std::isfinite(pox) || !std::isfinite(poy) || (pox == 0.0 && poy == 0.0)) {
+                double minX = pox;  // 引脚/图形边界最小 X。
+                double minY = poy;  // 引脚/图形边界最小 Y。
                 for (const auto& pin : part.pins) {
                     minX = qMin(minX, pin.settings.posX);
                     minY = qMin(minY, pin.settings.posY);
@@ -464,9 +467,9 @@ inline SymbolComponentIR toSymbolIR(const SymbolData& data) {
 
             const int irPartIndex = part.commonToAllParts ? -1 : partIdx;  // IR 中的部件索引。
 
-            // 引脚使用几何边界框原点；公共部件进入 Part Zero。
+            // 引脚与图形共用同一折算原点；公共部件进入 Part Zero。
             convertPins(part.pins, pox, poy, partIdx, part.commonToAllParts);
-            // 图形使用 part 显式原点
+            // 图形按部件显式原点折算；有逻辑原点时引脚与其共用同一原点。
             convertRectangles(part.rectangles, gox, goy, irPartIndex);
             convertCircles(part.circles, gox, goy, irPartIndex);
             convertEllipses(part.ellipses, gox, goy, irPartIndex);
