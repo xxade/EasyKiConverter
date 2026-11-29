@@ -257,16 +257,32 @@ AltiumPcbComponent ExporterAltiumFootprint::convertFootprint(const IR::Footprint
     }
     const double padCenterX = padsValid ? (padMinX + padMaxX) / 2.0 : 0.0;
     const double padCenterY = padsValid ? (padMinY + padMaxY) / 2.0 : 0.0;
+    // 通孔封装判定（与 generateComponentBody 的 DZ 规则同一条件）：EasyEDA 的 THT
+    // 模型按封装坐标系（画布减原点）authored，引脚/安装柱与 holes 焊盘坐标天然对应，
+    // XY 放置补偿取 0 即让引脚直接落入孔位；按焊盘/网格中心补偿反而会把引脚推出孔。
+    bool hasThroughHolePad = false;  // 是否含通孔焊盘。
+    for (const IR::FootprintPadIR& pad : data.pads) {
+        if (pad.holeSize > 0.2)
+            hasThroughHolePad = true;
+    }
+    for (const IR::FootprintHoleIR& hole : data.holes) {
+        if (hole.radius * 2.0 > 0.2)
+            hasThroughHolePad = true;
+    }
     // 焊盘中心相对图元中心的偏移仅在小于阈值时补偿：超过阈值的封装（连接器安装脚、
     // 不对称引脚排等）的焊盘包围盒中心远离本体，按 KiCad 语义直接以网格中心对齐原点。
     constexpr double padCenterCompensationLimitMm = 0.6;  // 毫米；焊盘中心补偿上限。
     constexpr double rawUnitsPerMm = 10000.0 / 0.0254;  // 原始单位/毫米。
-    const double padOffsetX = qBound(-padCenterCompensationLimitMm,
-                                     padCenterX - centerRawX / rawUnitsPerMm,
-                                     padCenterCompensationLimitMm);
-    const double padOffsetY = qBound(-padCenterCompensationLimitMm,
-                                     padCenterY - centerRawY / rawUnitsPerMm,
-                                     padCenterCompensationLimitMm);
+    const double padOffsetX = hasThroughHolePad
+                                 ? 0.0
+                                 : qBound(-padCenterCompensationLimitMm,
+                                          padCenterX - centerRawX / rawUnitsPerMm,
+                                          padCenterCompensationLimitMm);
+    const double padOffsetY = hasThroughHolePad
+                                 ? 0.0
+                                 : qBound(-padCenterCompensationLimitMm,
+                                          padCenterY - centerRawY / rawUnitsPerMm,
+                                          padCenterCompensationLimitMm);
     if (!model3DPath.isEmpty()) {
         stepData = loadStepData(model3DPath);
         modelName = QFileInfo(model3DPath).fileName();
@@ -288,8 +304,9 @@ AltiumPcbComponent ExporterAltiumFootprint::convertFootprint(const IR::Footprint
                 // 构造几何的大坐标顶点污染；EasyEDA 的 translation 也不作用于 STEP。
                 double bMinX = 0.0, bMaxX = 0.0, bMinY = 0.0, bMaxY = 0.0, bMinZ = 0.0, bMaxZ = 0.0;
                 const bool boundsOk = stepVertexBounds(model.stepData, &bMinX, &bMaxX, &bMinY, &bMaxY, &bMinZ, &bMaxZ);
-                const double meshCenterX = boundsOk ? (bMinX + bMaxX) / 2.0 : 0.0;
-                const double meshCenterY = boundsOk ? (bMinY + bMaxY) / 2.0 : 0.0;
+                // 通孔封装不做网格中心对齐（见上方 padOffset 注释），模型保持原始坐标。
+                const double meshCenterX = boundsOk && !hasThroughHolePad ? (bMinX + bMaxX) / 2.0 : 0.0;
+                const double meshCenterY = boundsOk && !hasThroughHolePad ? (bMinY + bMaxY) / 2.0 : 0.0;
                 model.x = AltiumCoord::mmToRaw(padOffsetX) - AltiumCoord::mmToRaw(meshCenterX);
                 // Y：画布偏移镜像后取负。
                 model.y = AltiumCoord::mmToRaw(-padOffsetY) - AltiumCoord::mmToRaw(meshCenterY);
@@ -646,6 +663,16 @@ void ExporterAltiumFootprint::generateComponentBody(AltiumPcbComponent& componen
         const QString modelId = makeModelId(modelIndex);  // 当前模型的稳定标识符。
         model.id = modelId;
 
+        // 通孔封装判定：存在带孔焊盘（含螺钉/定位孔）时，EasyEDA 模型坐标已相对
+        // 焊盘平面 authored——引脚/安装柱应穿过板下方。若仍按包围盒底面抬升会把
+        // 整个元件抬高 |zmin|（USB +8mm、TF/SW +0.5mm 悬空），此类元件 DZ 取 0。
+        // SMD 封装保持底面贴板的抬升规则。
+        bool hasThroughHolePad = false;  // 是否含通孔焊盘。
+        for (const auto& pad : component.pads) {
+            if (pad.holeSize > AltiumCoord::mmToRaw(0.2))
+                hasThroughHolePad = true;
+        }
+
         AltiumPcbComponentBody body;  // 当前模型对应的 ComponentBody 记录。
         body.modelId = modelId;
         body.modelName = model.name;
@@ -668,7 +695,7 @@ void ExporterAltiumFootprint::generateComponentBody(AltiumPcbComponent& componen
                                 || (qAbs(model.rotY) > 90.0 && qAbs(model.rotY) < 270.0);
             const double bottom = zFlipped ? -stepMaxZ : stepMinZ;
             const double height = stepMaxZ - stepMinZ;
-            const double lift = -bottom;  // 抬升旋转后的底面到板平面。
+            const double lift = hasThroughHolePad ? 0.0 : -bottom;  // SMD 抬升底面贴板；通孔元件保持模型原坐标。
             body.model3dDzRaw = AltiumCoord::mmToRaw(lift);
             model.dz = lift;  // Models/Data 索引的 DZ 与元件体保持一致。
             body.standoffHeightRaw = 0;
