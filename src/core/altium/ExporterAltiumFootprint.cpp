@@ -43,7 +43,8 @@ static QByteArray normalizeStepHeader(const QByteArray& step) {
 namespace EasyKiConverter {
 
 static bool stepVertexBounds(const QByteArray& step, double* minX, double* maxX, double* minY, double* maxY,
-                             double* minZ, double* maxZ, double* legCenterX = nullptr, double* legCenterY = nullptr);
+                             double* minZ, double* maxZ, double* legCenterX = nullptr, double* legCenterY = nullptr,
+                             double* bodyBottomZ = nullptr);
 
 namespace {
 
@@ -70,7 +71,7 @@ void mirrorPrimitivesForAltium(AltiumPcbComponent& component) {
         // Y 镜像取负角度即可保住弧段方向，是否交换起止角取决于弧在画布中的扫掠方向：
         // 存储的 endAngle − startAngle 是带符号扫掠。逆时针数值扫掠（SVG sweep=1，含 0→360
         // 整圆）镜像后在 Altium 逆时针坐标系中需要交换起止角（与原实现一致）；顺时针扫掠
-        // （SVG sweep=0，如 TF 封装轮廓弧 287°→271°）交换会得到互补弧（344°大圆），仅取负即可。
+        // （SVG sweep=0，如封装轮廓中的大半径短弧）交换会得到互补弧（接近整圆），仅取负即可。
         const double startAngle = arc.startAngle;
         const double endAngle = arc.endAngle;
         const bool swapAngles = endAngle > startAngle;
@@ -597,7 +598,7 @@ void ExporterAltiumFootprint::centerComponent(AltiumPcbComponent& component) {
  * @return 成功提取到至少一个顶点时返回 true。
  */
 static bool stepVertexBounds(const QByteArray& step, double* minX, double* maxX, double* minY, double* maxY,
-                             double* minZ, double* maxZ, double* legCenterX, double* legCenterY) {
+                             double* minZ, double* maxZ, double* legCenterX, double* legCenterY, double* bodyBottomZ) {
     constexpr double outlierLimit = 100.0;  // 毫米；超出此值的坐标视为导出器伪影（占位“无限远”点），忽略。
     struct StepPoint3 {
         double x;
@@ -629,6 +630,12 @@ static bool stepVertexBounds(const QByteArray& step, double* minX, double* maxX,
     double loZ = 0.0, hiZ = 0.0;  // Z 上下界。
     bool found = false;  // 是否提取到有效顶点。
     QVector<StepPoint3> vertices;  // 有效几何顶点（用于最低点中心计算）。
+    struct SliceStats {
+        int count;
+        double minX;
+        double maxX;
+    };  // 水平切片统计（顶点数与 X 跨度）。
+    QMap<double, SliceStats> zSlices;  // 按精确 Z 值（0.001mm 粒度）的切片统计。
     auto vpIt = vpRe.globalMatch(QString::fromLatin1(step));
     while (vpIt.hasNext()) {
         const auto match = vpIt.next();
@@ -636,6 +643,17 @@ static bool stepVertexBounds(const QByteArray& step, double* minX, double* maxX,
         if (qAbs(point.x) > outlierLimit || qAbs(point.y) > outlierLimit || qAbs(point.z) > outlierLimit)
             continue;  // 伪影点不参与包围盒。
         vertices.append(point);
+        // Z-键按 0.001mm 粒度合并：STEP 坐标含 float 噪声，同一几何平面上的
+        // 顶点坐标差异 <1e-6mm。
+        const double zKey = qRound(point.z * 1000.0) / 1000.0;
+        SliceStats& slice = zSlices[zKey];
+        if (slice.count == 0) {
+            slice.minX = slice.maxX = point.x;
+        } else {
+            slice.minX = qMin(slice.minX, point.x);
+            slice.maxX = qMax(slice.maxX, point.x);
+        }
+        ++slice.count;
         if (!found) {
             loX = hiX = point.x;
             loY = hiY = point.y;
@@ -671,6 +689,25 @@ static bool stepVertexBounds(const QByteArray& step, double* minX, double* maxX,
             }
             *legCenterX = count > 0 ? sumX / count : 0.0;
             *legCenterY = count > 0 ? sumY / count : 0.0;
+        }
+        if (bodyBottomZ) {
+            // 本体底面：最低的“板片”切片——顶点数 ≥ max(16, 最密切片/4) 且
+            // X 跨度覆盖网格宽度 ≥75%。引脚/安装柱切片要么稀疏（每层几个
+            // 顶点）要么窄条（仅覆盖中部宽度），两个判据都能排除；无满足
+            // 判据的切片时回退为包围盒底面。0.75 系数因安装翼可能比本体壳宽。
+            int maxCount = 0;
+            for (const SliceStats& slice : zSlices)
+                maxCount = qMax(maxCount, slice.count);
+            double bottom = loZ;
+            const int threshold = qMax(16, maxCount / 4);
+            const double widthLimit = (hiX - loX) * 0.75;
+            for (auto sliceIt = zSlices.begin(); sliceIt != zSlices.end(); ++sliceIt) {
+                if (sliceIt->count >= threshold && sliceIt->maxX - sliceIt->minX >= widthLimit) {
+                    bottom = sliceIt.key();
+                    break;
+                }
+            }
+            *bodyBottomZ = bottom;
         }
     }
     return found;
@@ -722,7 +759,7 @@ void ExporterAltiumFootprint::generateComponentBody(AltiumPcbComponent& componen
 
         // 通孔封装判定：存在带孔焊盘（含螺钉/定位孔）时，EasyEDA 模型坐标已相对
         // 焊盘平面 authored——引脚/安装柱应穿过板下方。若仍按包围盒底面抬升会把
-        // 整个元件抬高 |zmin|（USB +8mm、TF/SW +0.5mm 悬空），此类元件 DZ 取 0。
+        // 整个元件抬高 |zmin| 悬空在板上方，此类元件按本体底面贴板（见下方 lift）。
         // SMD 封装保持底面贴板的抬升规则。
         bool hasThroughHolePad = false;  // 是否含通孔焊盘。
         for (const auto& pad : component.pads) {
@@ -745,14 +782,18 @@ void ExporterAltiumFootprint::generateComponentBody(AltiumPcbComponent& componen
         // Altium 重新导入 STEP 时把元件体轮廓与 standoff/overallheight 设为模型网格顶点
         // （VERTEX_POINT）的包围盒；按该行为设置使记录与 Altium 自身保存的字节一致。
         double stepMinX = 0.0, stepMaxX = 0.0, stepMinY = 0.0, stepMaxY = 0.0, stepMinZ = 0.0, stepMaxZ = 0.0;
-        if (stepVertexBounds(model.stepData, &stepMinX, &stepMaxX, &stepMinY, &stepMaxY, &stepMinZ, &stepMaxZ)) {
+        double bodyBottom = 0.0;  // 本体底面 Z（毫米，密集水平切片判定）。
+        if (stepVertexBounds(model.stepData, &stepMinX, &stepMaxX, &stepMinY, &stepMaxY, &stepMinZ, &stepMaxZ,
+                             nullptr, nullptr, &bodyBottom)) {
             // 模型底面贴板：绕 X 或 Y 轴 180° 旋转后几何 Z 翻转，底面为 -stepMaxZ；
             // Altium 按 ROTX/ROTY 自行翻转底层元件的渲染，包围盒按翻转后的底面抬升。
             const bool zFlipped = (qAbs(model.rotX) > 90.0 && qAbs(model.rotX) < 270.0)
                                 || (qAbs(model.rotY) > 90.0 && qAbs(model.rotY) < 270.0);
             const double bottom = zFlipped ? -stepMaxZ : stepMinZ;
             const double height = stepMaxZ - stepMinZ;
-            const double lift = hasThroughHolePad ? 0.0 : -bottom;  // SMD 抬升底面贴板；通孔元件保持模型原坐标。
+            // 通孔元件按本体底面（板片切片判定）贴板抬升，引脚穿过板面向下
+            // 延伸；SMD 保持包围盒底面贴板的抬升规则。
+            const double lift = hasThroughHolePad ? -bodyBottom : -bottom;
             body.model3dDzRaw = AltiumCoord::mmToRaw(lift);
             model.dz = lift;  // Models/Data 索引的 DZ 与元件体保持一致。
             body.standoffHeightRaw = 0;
