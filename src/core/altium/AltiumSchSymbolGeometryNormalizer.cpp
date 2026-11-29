@@ -158,9 +158,11 @@ void AltiumSchSymbolGeometryNormalizer::normalize(AltiumSchComponent& component)
     if (minX == INT_MAX)
         return;
 
-    // 统一平移量：直接取包围盒中心（不做中间量化，避免累计误差）。
-    const int offsetX = (minX + maxX) / 2;  // X 方向原点偏移。
-    int offsetY = (minY + maxY) / 2;  // Y 方向原点偏移。
+    // 统一平移量：取包围盒中心并吸附到导出坐标网格（10 mil = 100000 原始单位）。
+    // 平移量若非网格整数倍，所有顶点会带上 .5 网格小数；浮点误差会让相邻顶点
+    // 舍入方向不一致，微小三角形（如 LED 箭头尖端）会被扭曲成不规则形状。
+    const int offsetX = static_cast<int>(std::lround((minX + maxX) / 200000.0)) * 100000;  // X 方向原点偏移。
+    int offsetY = static_cast<int>(std::lround((minY + maxY) / 200000.0)) * 100000;  // Y 方向原点偏移。
 
     // 对整个符号施加同一平移向量，所有图元的相对几何保持不变。
     const auto translateAll = [&](int dx, int dy) {
