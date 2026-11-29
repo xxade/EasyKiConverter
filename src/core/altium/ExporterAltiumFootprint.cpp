@@ -67,11 +67,15 @@ void mirrorPrimitivesForAltium(AltiumPcbComponent& component) {
     }
     for (auto& arc : component.arcs) {
         arc.centerY = -arc.centerY;
-        // Y 镜像会反转弧线扫掠方向：交换并以负值映射起止角。
-        const double startAngle = -arc.endAngle;
-        const double endAngle = -arc.startAngle;
-        arc.startAngle = startAngle;
-        arc.endAngle = endAngle;
+        // Y 镜像取负角度即可保住弧段方向，是否交换起止角取决于弧在画布中的扫掠方向：
+        // 存储的 endAngle − startAngle 是带符号扫掠。逆时针数值扫掠（SVG sweep=1，含 0→360
+        // 整圆）镜像后在 Altium 逆时针坐标系中需要交换起止角（与原实现一致）；顺时针扫掠
+        // （SVG sweep=0，如 TF 封装轮廓弧 287°→271°）交换会得到互补弧（344°大圆），仅取负即可。
+        const double startAngle = arc.startAngle;
+        const double endAngle = arc.endAngle;
+        const bool swapAngles = endAngle > startAngle;
+        arc.startAngle = swapAngles ? -endAngle : -startAngle;
+        arc.endAngle = swapAngles ? -startAngle : -endAngle;
     }
     for (auto& fill : component.fills) {
         fill.corner1Y = -fill.corner1Y;
