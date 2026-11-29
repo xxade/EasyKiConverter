@@ -160,8 +160,9 @@ bool ExporterAltiumFootprint::exportFootprintLibrary(const QList<IR::FootprintCo
 AltiumPcbComponent ExporterAltiumFootprint::convertFootprint(const IR::FootprintComponentIR& data,
                                                              const QString& model3DPath) {
     AltiumPcbComponent component;  // 转换后的 Altium 封装组件。
-    component.name = data.name;
-    component.description = data.description;
+    // 名称/描述折算为 Latin-1（与符号导出同一折算，保证 Altium 按名称匹配的两者一致）。
+    component.name = AltiumWriterUtils::toAltiumLatin1(data.name);
+    component.description = AltiumWriterUtils::toAltiumLatin1(data.description);
     component.height = data.height;  // IR height 已经是 mm
 
     // 转换焊盘
@@ -324,7 +325,7 @@ AltiumPcbComponent ExporterAltiumFootprint::convertFootprint(const IR::Footprint
         for (const IR::Model3DIR& model3d : data.models3d) {
             if (model3d.hasStepData()) {
                 AltiumPcbComponent::Model3D model;  // 从 IR 转换的三维模型记录。
-                model.name = model3d.name();
+                model.name = AltiumWriterUtils::toAltiumLatin1(model3d.name());  // 模型名折算为 Latin-1。
                 model.stepData = normalizeStepHeader(model3d.stepData());
                 const auto& rot = model3d.rotation();  // 模型旋转变换。
                 model.rotX = rot.x;
@@ -363,7 +364,7 @@ AltiumPcbComponent ExporterAltiumFootprint::convertFootprint(const IR::Footprint
     // 如果有 3D 模型数据但 models 列表为空，补全
     if (!stepData.isEmpty() && component.models.isEmpty()) {
         AltiumPcbComponent::Model3D model;  // 从单独 STEP 文件补建的三维模型记录。
-        model.name = modelName;
+        model.name = AltiumWriterUtils::toAltiumLatin1(modelName);  // 模型名折算为 Latin-1。
         model.stepData = normalizeStepHeader(stepData);
         component.models.append(model);
     }
@@ -389,7 +390,7 @@ AltiumPcbComponent ExporterAltiumFootprint::convertFootprint(const IR::Footprint
  */
 AltiumPcbPad ExporterAltiumFootprint::convertPad(const IR::FootprintPadIR& pad) {
     AltiumPcbPad altiumPad;  // 转换后的 Altium 焊盘记录。
-    altiumPad.designator = pad.number;
+    altiumPad.designator = AltiumWriterUtils::toAltiumLatin1(pad.number);  // 焊盘编号折算为 Latin-1。
     altiumPad.locationX = AltiumCoord::mmToRaw(pad.position.x());
     altiumPad.locationY = AltiumCoord::mmToRaw(pad.position.y());
 
@@ -522,7 +523,7 @@ AltiumPcbText ExporterAltiumFootprint::convertText(const IR::FootprintTextIR& te
     AltiumPcbText altiumText;  // 转换后的 Altium 文本记录。
     altiumText.locationX = AltiumCoord::mmToRaw(text.position.x());
     altiumText.locationY = AltiumCoord::mmToRaw(text.position.y());
-    altiumText.text = text.text;
+    altiumText.text = AltiumWriterUtils::toAltiumLatin1(text.text);  // 文本折算为 Latin-1。
     altiumText.rotation = text.rotation;
     altiumText.height = AltiumCoord::mmToRaw(text.fontSize);
     altiumText.strokeWidth = AltiumCoord::mmToRaw(text.strokeWidth);

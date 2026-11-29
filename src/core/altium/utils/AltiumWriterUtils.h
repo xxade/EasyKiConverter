@@ -122,6 +122,54 @@ inline uint32_t stepModelChecksum(const QByteArray& stepPayload) {
 }
 
 /**
+ * @brief 把文本折算为 Altium 短字符串要求的 Latin-1 编码。
+ * @details 常见 Unicode 变体（⁺ ⁻ − 全角符号、希腊 μ 等）折算回 ASCII/Latin-1；
+ *          其余无法编码的字符替换为 ?。SchLib 与 PcbLib 导出共用，保证同一元件
+ *          的符号名与封装名折算结果一致（Altium 按名称匹配两者）。
+ * @param value 原始文本。
+ * @return Latin-1 安全的文本。
+ */
+inline QString toAltiumLatin1(const QString& value) {
+    QString folded;
+    folded.reserve(value.size());
+    for (const QChar c : value) {
+        switch (c.unicode()) {
+            case 0x207A:
+                folded += QLatin1String("+");  // 上标加号。
+                break;
+            case 0x207B:
+                folded += QLatin1String("-");  // 上标减号。
+                break;
+            case 0x2212:
+            case 0x2013:
+            case 0x2014:
+                folded += QLatin1String("-");  // 各类长破折号 → ASCII 连字符。
+                break;
+            case 0xFF0B:
+                folded += QLatin1String("+");  // 全角加号。
+                break;
+            case 0xFF0D:
+                folded += QLatin1String("-");  // 全角减号。
+                break;
+            case 0x03BC:
+                folded += QChar(0x00B5);  // 希腊 μ → Latin-1 微符号 µ。
+                break;
+            case 0x2103:
+                folded += QString::fromLatin1("°C");  // ℃ → Latin-1 度符号 + C。
+                break;
+            case 0x03A9:
+            case 0x2126:
+                folded += QLatin1String("Ohm");  // 希腊 Ω 与 Ohm 符号 → ASCII Ohm。
+                break;
+            default:
+                folded += c;
+                break;
+        }
+    }
+    return QString::fromLatin1(folded.toLatin1());
+}
+
+/**
  * @brief 将封装名编码为 Altium IDENTIFIER 字段（ASCII 码点逗号列表）。
  * @param name 封装名称。
  * @return 形如 "67,48,52,48,50" 的码点列表；空名返回空串。
