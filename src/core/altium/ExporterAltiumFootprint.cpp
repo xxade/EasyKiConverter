@@ -42,14 +42,18 @@ static QByteArray normalizeStepHeader(const QByteArray& step) {
 
 namespace EasyKiConverter {
 
+static bool stepVertexBounds(const QByteArray& step, double* minX, double* maxX, double* minY, double* maxY,
+                             double* minZ, double* maxZ);
+
 namespace {
 
 /**
- * @brief 将封装图元整体按 Y 轴镜像，并归零三维模型的 Z 偏移。
+ * @brief 将封装图元整体按 Y 轴镜像。
  * @details EasyEDA 封装画布是俯视且 Y 轴向下，而 Altium PCB 俯视坐标系 Y 轴向上。
  *          若不做镜像，导出的封装相对 3D 模型呈镜像（焊盘排布上下颠倒）。
- *          EasyEDA 的 STEP 模型自身以放置平面为原点编写（穿孔件几何延伸到板下方），
- *          Altium 的 Model3D DZ 应保持 0，EasyEDA 的 z 属性偏移只用于 KiCad/WRL 补偿。
+ *          3D 模型不受影响：模型放置偏移是 STEP 原始坐标系下的几何中心补偿
+ *          （stepOffset），模型几何本身也按 STEP 原始坐标渲染，无需镜像；
+ *          底面贴板的 DZ 抬升由 generateComponentBody 按 STEP 包围盒计算。
  * @param component 待转换的 Altium 封装组件。
  */
 void mirrorPrimitivesForAltium(AltiumPcbComponent& component) {
@@ -80,11 +84,6 @@ void mirrorPrimitivesForAltium(AltiumPcbComponent& component) {
     for (auto& text : component.texts) {
         text.locationY = -text.locationY;
         text.rotation = -text.rotation;
-    }
-    for (auto& model : component.models) {
-        // 模型放置原点按 Y 镜像；模型内部几何保持 STEP 原始坐标。
-        model.y = -model.y;
-        model.dz = 0.0;
     }
 }
 
@@ -232,6 +231,38 @@ AltiumPcbComponent ExporterAltiumFootprint::convertFootprint(const IR::Footprint
     // 加载 3D 模型
     QByteArray stepData;  // 待嵌入的 STEP 文件数据。
     QString modelName;  // 3D 模型显示名称。
+    // 图元包围盒中心（镜像前的原始坐标），用于把模型放置换算为相对封装中心的偏移。
+    const AltiumFootprintBounds placeBounds =
+        AltiumFootprintGeometryNormalizer::computeBounds(component, false);
+    const double centerRawX = placeBounds.valid ? (placeBounds.minX + placeBounds.maxX) / 2.0 : 0.0;
+    const double centerRawY = placeBounds.valid ? (placeBounds.minY + placeBounds.maxY) / 2.0 : 0.0;
+    // 焊盘包围盒中心（毫米，画布坐标）：3D 模型应对齐到焊盘中心而非图元整体中心。
+    double padMinX = 0.0, padMaxX = 0.0, padMinY = 0.0, padMaxY = 0.0;
+    bool padsValid = false;
+    for (const IR::FootprintPadIR& pad : data.pads) {
+        if (!padsValid) {
+            padMinX = padMaxX = pad.position.x();
+            padMinY = padMaxY = pad.position.y();
+            padsValid = true;
+        } else {
+            padMinX = qMin(padMinX, pad.position.x());
+            padMaxX = qMax(padMaxX, pad.position.x());
+            padMinY = qMin(padMinY, pad.position.y());
+            padMaxY = qMax(padMaxY, pad.position.y());
+        }
+    }
+    const double padCenterX = padsValid ? (padMinX + padMaxX) / 2.0 : 0.0;
+    const double padCenterY = padsValid ? (padMinY + padMaxY) / 2.0 : 0.0;
+    // 焊盘中心相对图元中心的偏移仅在小于阈值时补偿：超过阈值的封装（连接器安装脚、
+    // 不对称引脚排等）的焊盘包围盒中心远离本体，按 KiCad 语义直接以网格中心对齐原点。
+    constexpr double padCenterCompensationLimitMm = 0.6;  // 毫米；焊盘中心补偿上限。
+    constexpr double rawUnitsPerMm = 10000.0 / 0.0254;  // 原始单位/毫米。
+    const double padOffsetX = qBound(-padCenterCompensationLimitMm,
+                                     padCenterX - centerRawX / rawUnitsPerMm,
+                                     padCenterCompensationLimitMm);
+    const double padOffsetY = qBound(-padCenterCompensationLimitMm,
+                                     padCenterY - centerRawY / rawUnitsPerMm,
+                                     padCenterCompensationLimitMm);
     if (!model3DPath.isEmpty()) {
         stepData = loadStepData(model3DPath);
         modelName = QFileInfo(model3DPath).fileName();
@@ -246,11 +277,18 @@ AltiumPcbComponent ExporterAltiumFootprint::convertFootprint(const IR::Footprint
                 model.rotX = rot.x;
                 model.rotY = rot.y;
                 model.rotZ = rot.z;
-                const auto& translation = model3d.translation();  // 模型平移变换。
-                const auto& stepOffset = model3d.stepOffsetMm();  // STEP 原点偏移。
-                model.x = AltiumCoord::mmToRaw(translation.x + stepOffset.x);
-                model.y = AltiumCoord::mmToRaw(translation.y + stepOffset.y);
-                model.dz = translation.z + stepOffset.z;
+                // XY = 焊盘中心相对图元包围盒中心的偏移，减去 STEP 网格顶点包围盒中心
+                // （滤除导出器伪影点），使模型按自身几何中心对齐到焊盘中心（与 KiCad
+                // 语义一致：模型几何按 STEP 原始坐标渲染，放置补偿仅对齐用）。
+                // stepOffset 不使用：它由共享的几何中心计算得出，会被 SolidWorks
+                // 构造几何的大坐标顶点污染；EasyEDA 的 translation 也不作用于 STEP。
+                double bMinX = 0.0, bMaxX = 0.0, bMinY = 0.0, bMaxY = 0.0, bMinZ = 0.0, bMaxZ = 0.0;
+                const bool boundsOk = stepVertexBounds(model.stepData, &bMinX, &bMaxX, &bMinY, &bMaxY, &bMinZ, &bMaxZ);
+                const double meshCenterX = boundsOk ? (bMinX + bMaxX) / 2.0 : 0.0;
+                const double meshCenterY = boundsOk ? (bMinY + bMaxY) / 2.0 : 0.0;
+                model.x = AltiumCoord::mmToRaw(padOffsetX) - AltiumCoord::mmToRaw(meshCenterX);
+                // Y：画布偏移镜像后取负。
+                model.y = AltiumCoord::mmToRaw(-padOffsetY) - AltiumCoord::mmToRaw(meshCenterY);
                 component.models.append(model);
             }
         }
@@ -620,8 +658,17 @@ void ExporterAltiumFootprint::generateComponentBody(AltiumPcbComponent& componen
         // （VERTEX_POINT）的包围盒；按该行为设置使记录与 Altium 自身保存的字节一致。
         double stepMinX = 0.0, stepMaxX = 0.0, stepMinY = 0.0, stepMaxY = 0.0, stepMinZ = 0.0, stepMaxZ = 0.0;
         if (stepVertexBounds(model.stepData, &stepMinX, &stepMaxX, &stepMinY, &stepMaxY, &stepMinZ, &stepMaxZ)) {
-            body.standoffHeightRaw = AltiumCoord::mmToRaw(stepMinZ);
-            body.overallHeightRaw = AltiumCoord::mmToRaw(stepMaxZ);
+            // 模型底面贴板：绕 X 或 Y 轴 180° 旋转后几何 Z 翻转，底面为 -stepMaxZ；
+            // Altium 按 ROTX/ROTY 自行翻转底层元件的渲染，包围盒按翻转后的底面抬升。
+            const bool zFlipped = (qAbs(model.rotX) > 90.0 && qAbs(model.rotX) < 270.0)
+                                || (qAbs(model.rotY) > 90.0 && qAbs(model.rotY) < 270.0);
+            const double bottom = zFlipped ? -stepMaxZ : stepMinZ;
+            const double height = stepMaxZ - stepMinZ;
+            const double lift = -bottom;  // 抬升旋转后的底面到板平面。
+            body.model3dDzRaw = AltiumCoord::mmToRaw(lift);
+            model.dz = lift;  // Models/Data 索引的 DZ 与元件体保持一致。
+            body.standoffHeightRaw = 0;
+            body.overallHeightRaw = AltiumCoord::mmToRaw(height);
             // 矩形轮廓：与模型 XY 包围盒一致（原始坐标单位）。
             body.outline = {QPointF(AltiumCoord::mmToRaw(stepMinX), AltiumCoord::mmToRaw(stepMinY)),
                             QPointF(AltiumCoord::mmToRaw(stepMaxX), AltiumCoord::mmToRaw(stepMinY)),

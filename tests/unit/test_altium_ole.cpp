@@ -5049,9 +5049,9 @@ private slots:
     }
 
     /**
-     * @brief 验证 Altium 3D 元件体保留 STEP 原点补偿。
+     * @brief 验证 Altium 3D 元件体把模型网格中心对齐到封装中心放置。
      */
-    void altiumFootprintPreservesStepOffsetInComponentBody() {
+    void altiumFootprintAlignsModelToPadCenter() {
         // tempDir：测试使用的文件系统路径。
         QTemporaryDir tempDir;
         QVERIFY(tempDir.isValid());
@@ -5116,13 +5116,13 @@ private slots:
             // modelName：测试使用的元器件标识或名称。
             const QString modelName = params.value(QStringLiteral("MODEL.NAME"));
             if (modelName == QStringLiteral("offset.step")) {
-                QCOMPARE(params.value(QStringLiteral("MODEL.2D.X")), expectedMil(5.0));
-                // 封装图元按 Y 镜像以匹配 3D 模型朝向；3D 模型 DZ 固定为 0。
-                QCOMPARE(params.value(QStringLiteral("MODEL.2D.Y")), expectedMil(-7.0));
+                // XY = −网格中心（STEP 无可测顶点时为 0，模型对齐封装中心）；DZ 固定为 0。
+                QCOMPARE(params.value(QStringLiteral("MODEL.2D.X")), expectedMil(0.0));
+                QCOMPARE(params.value(QStringLiteral("MODEL.2D.Y")), expectedMil(0.0));
                 QCOMPARE(params.value(QStringLiteral("MODEL.3D.DZ")), expectedMil(0.0));
             } else if (modelName == QStringLiteral("second.step")) {
-                QCOMPARE(params.value(QStringLiteral("MODEL.2D.X")), expectedMil(11.0));
-                QCOMPARE(params.value(QStringLiteral("MODEL.2D.Y")), expectedMil(-13.0));
+                QCOMPARE(params.value(QStringLiteral("MODEL.2D.X")), expectedMil(0.0));
+                QCOMPARE(params.value(QStringLiteral("MODEL.2D.Y")), expectedMil(0.0));
                 QCOMPARE(params.value(QStringLiteral("MODEL.3D.DZ")), expectedMil(0.0));
             } else {
                 QFAIL("unexpected 3D model name");

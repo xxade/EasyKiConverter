@@ -120,10 +120,8 @@ void AltiumFootprintGeometryNormalizer::translate(AltiumPcbComponent& component,
         text.locationX -= offsetX;
         text.locationY -= offsetY;
     }
-    for (auto& model : component.models) {
-        model.x -= offsetX;
-        model.y -= offsetY;
-    }
+    // 3D 模型不平移：其 XY 已是 STEP 原始坐标系下的几何中心补偿，
+    // 模型几何中心应落在封装原点，与图元的平移量无关。
 }
 
 }  // namespace EasyKiConverter
