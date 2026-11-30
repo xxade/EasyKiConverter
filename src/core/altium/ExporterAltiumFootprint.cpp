@@ -10,6 +10,7 @@
 #include <QFileInfo>
 #include <QHash>
 #include <QRegularExpression>
+#include <cmath>
 
 /**
  * @brief 规范化 STEP 头部（ISO-10303-21 HEADER 段）。
@@ -692,18 +693,48 @@ static bool stepVertexBounds(const QByteArray& step, double* minX, double* maxX,
             *legCenterY = count > 0 ? sumY / count : 0.0;
         }
         if (bodyBottomZ) {
-            // 本体底面：最低的“板片”切片——顶点数 ≥ max(16, 最密切片/4) 且
-            // X 跨度覆盖网格宽度 ≥75%。引脚/安装柱切片要么稀疏（每层几个
-            // 顶点）要么窄条（仅覆盖中部宽度），两个判据都能排除；无满足
-            // 判据的切片时回退为包围盒底面。0.75 系数因安装翼可能比本体壳宽。
+            // 本体底面候选判据（几何推导，不针对特定元件）：
+            // 1) 密集切片——顶点数 ≥ max(16, 最密切片/4) 且 X 跨度覆盖网格
+            //    宽度 ≥75%；适配细分网格模型。
+            // 2) 宽于脚部的切片——切片存在距所有脚尖端簇 (>1mm) 的顶点；
+            //    脚/安装柱是尖端正上方的细柱，其顶点不会远离尖端簇，而本体
+            //    轮廓比脚部宽，底缘切片必含远离尖端的顶点。稀疏 BREP 模型
+            //    （本体底缘被弧段切成少数顶点）只有此判据能命中真实底面。
+            // 取满足任一判据的最低切片；均不满足时回退为包围盒底面。
             int maxCount = 0;
             for (const SliceStats& slice : zSlices)
                 maxCount = qMax(maxCount, slice.count);
+            // 脚尖端点：贴近最低 Z 的顶点集合（每根脚/柱的尖端轮廓）。
+            QVector<QPointF> tipPoints;  // 尖端层顶点 XY。
+            for (const auto& point : vertices) {
+                if (point.z <= loZ + 0.05)
+                    tipPoints.append(QPointF(point.x, point.y));
+            }
+            QHash<double, bool> farSlice;  // 切片是否含远离所有尖端点的顶点。
+            for (const auto& point : vertices) {
+                const double zKey = qRound(point.z * 1000.0) / 1000.0;
+                if (farSlice.value(zKey, false))
+                    continue;
+                // 尖端层本身不参与宽于脚部判据：尖端（含球头/展脚）可以比
+                // 脚杆宽，否则会把包围盒底面误判为本体底面导致元件悬空。
+                if (point.z <= loZ + 0.05)
+                    continue;
+                bool far = true;  // 当前顶点是否距所有尖端点 >1mm。
+                for (const QPointF& tip : tipPoints) {
+                    if (std::hypot(point.x - tip.x(), point.y - tip.y()) <= 1.0) {
+                        far = false;
+                        break;
+                    }
+                }
+                if (far)
+                    farSlice.insert(zKey, true);
+            }
             double bottom = loZ;
             const int threshold = qMax(16, maxCount / 4);
             const double widthLimit = (hiX - loX) * 0.75;
             for (auto sliceIt = zSlices.begin(); sliceIt != zSlices.end(); ++sliceIt) {
-                if (sliceIt->count >= threshold && sliceIt->maxX - sliceIt->minX >= widthLimit) {
+                if ((sliceIt->count >= threshold && sliceIt->maxX - sliceIt->minX >= widthLimit)
+                    || farSlice.value(sliceIt.key(), false)) {
                     bottom = sliceIt.key();
                     break;
                 }
