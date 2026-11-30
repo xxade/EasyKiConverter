@@ -319,13 +319,13 @@ AltiumPcbComponent ExporterAltiumFootprint::convertFootprint(const IR::Footprint
                                           padCenterCompensationLimitMm);
     if (!model3DPath.isEmpty()) {
         stepData = loadStepData(model3DPath);
-        modelName = QFileInfo(model3DPath).fileName();
+        modelName = AltiumWriterUtils::ensureStepExtension(QFileInfo(model3DPath).fileName());
     } else if (!data.models3d.isEmpty()) {
         // 从 IR 的 3D 模型中加载 STEP 数据
         for (const IR::Model3DIR& model3d : data.models3d) {
             if (model3d.hasStepData()) {
                 AltiumPcbComponent::Model3D model;  // 从 IR 转换的三维模型记录。
-                model.name = AltiumWriterUtils::toAltiumLatin1(model3d.name());  // 模型名折算为 Latin-1。
+                model.name = AltiumWriterUtils::toAltiumLatin1(AltiumWriterUtils::ensureStepExtension(model3d.name()));  // 模型名折算为 Latin-1。
                 model.stepData = normalizeStepHeader(model3d.stepData());
                 const auto& rot = model3d.rotation();  // 模型旋转变换。
                 model.rotX = rot.x;

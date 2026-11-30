@@ -3,6 +3,7 @@
 #include "FootprintModel3DPreparation.h"
 #include "KiCadLibraryTableManager.h"
 #include "core/ExporterFactory.h"
+#include "core/altium/utils/AltiumWriterUtils.h"
 #include "core/horizon/HorizonPoolIntegration.h"
 #include "core/interfaces/ISymbolExporter.h"
 #include "core/ir/ComponentDataConverter.h"
@@ -14,9 +15,12 @@
 #include <QDebug>
 #include <QDir>
 #include <QFile>
+#include <QMap>
 #include <QMutexLocker>
 #include <QSet>
 #include <QThread>
+
+#include <algorithm>
 
 namespace EasyKiConverter {
 
@@ -401,31 +405,52 @@ void FootprintExportStage::doLibraryExport(const QStringList& componentIds,
     }
 
     if (m_options.targetFormat == TargetEdaFormat::Altium) {
-        // Altium PcbLib 要求封装名称（不区分大小写）唯一。实际 BOM 中多个
-        // 元件经常共用同一个封装，例如多个 C0603，但它们仍可能关联不同
-        // 的元件数据或三维模型，因此不能简单丢弃重复项。
-        QSet<QString> usedNames;  ///< 已使用的 Altium 封装名称集合。
+        // Altium PcbLib 要求封装名称（不区分大小写）唯一，且每个封装只携带一个
+        // 内嵌三维模型。实际 BOM 中多个元件经常共用同一个封装（例如多个 C0603）。
+        // 当内嵌 STEP 模型一致时，重复封装应合并为同一条库记录（各元件仍引用
+        // 原始名称）；只有内嵌模型不一致时才重命名重复封装，避免丢失模型。
+        QSet<QString> usedNames;  ///< 已使用的 Altium 封装名称集合（大小写折叠）。
+        QMap<QString, uint32_t> keptChecksums;  ///< 保留封装名到其内嵌 STEP 校验和的映射。
+        QList<int> mergedIndices;  ///< 被合并、需要从库记录中移除的封装索引。
         for (int index = 0; index < footprintList.size(); ++index) {  // 当前封装索引。
             FootprintData& footprint = footprintList[index];  ///< 当前待处理的封装。
             FootprintInfo info = footprint.info();  ///< 当前封装基本信息。
             const QString baseName = info.name.trimmed();  ///< 当前封装的原始名称。
-            QString uniqueName = baseName;  ///< 当前封装的候选唯一名称。
-            int suffix = 1;  ///< 名称冲突时使用的后缀序号。
-            while (usedNames.contains(uniqueName.toCaseFolded())) {
-                const QString componentId = collectedIds.value(index);  ///< 用于区分重名封装的元器件编号。
-                uniqueName = QStringLiteral("%1_%2").arg(baseName, componentId);
-                if (suffix > 1)
-                    uniqueName += QStringLiteral("_%1").arg(suffix);
-                ++suffix;
+            if (baseName.isEmpty()) {
+                continue;
             }
-
-            if (uniqueName != info.name) {
+            const QString key = baseName.toCaseFolded();  ///< 唯一性判定使用的名称键。
+            const uint32_t checksum = AltiumWriterUtils::stepModelChecksum(footprint.model3D().step());  ///< 当前内嵌 STEP 模型校验和。
+            auto kept = keptChecksums.find(key);  ///< 该名称是否已有保留记录。
+            if (kept != keptChecksums.end()) {
+                if (kept.value() == checksum) {
+                    mergedIndices.append(index);
+                    qWarning() << "FootprintExportStage: Merged duplicate Altium footprint" << baseName << "from"
+                               << collectedIds.value(index);
+                    continue;
+                }
+                // 同名但内嵌模型不同：无法合并，沿用重命名策略。
+                QString uniqueName = QStringLiteral("%1_%2").arg(baseName, collectedIds.value(index));  ///< 重命名候选。
+                int suffix = 2;  ///< 名称冲突时使用的后缀序号。
+                while (usedNames.contains(uniqueName.toCaseFolded())) {
+                    uniqueName = QStringLiteral("%1_%2_%3").arg(baseName, collectedIds.value(index)).arg(suffix);
+                    ++suffix;
+                }
                 info.name = uniqueName;
                 footprint.setInfo(info);
                 qWarning() << "FootprintExportStage: Renamed duplicate Altium footprint" << baseName << "to"
                            << uniqueName;
+                usedNames.insert(uniqueName.toCaseFolded());
+                continue;
             }
-            usedNames.insert(uniqueName.toCaseFolded());
+            keptChecksums.insert(key, checksum);
+            usedNames.insert(key);
+        }
+
+        // 按倒序删除被合并的封装记录，避免删除影响后续索引。
+        std::sort(mergedIndices.begin(), mergedIndices.end());
+        for (auto it = mergedIndices.rbegin(); it != mergedIndices.rend(); ++it) {  // 倒序合并索引迭代器。
+            footprintList.erase(footprintList.begin() + *it);
         }
     }
 

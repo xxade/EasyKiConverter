@@ -55,6 +55,24 @@ inline bool isValidImageStorageName(const QString& name) {
 }
 
 /**
+ * @brief 为嵌入的 3D 模型名补齐文件扩展名。
+ * @param name 不含目录的模型名。
+ * @return 缺少 STEP 扩展名时追加 `.step` 后的名称。
+ * @details Altium Model Server 按嵌入模型名的扩展名分发解析器；缺少扩展名的
+ *          STEP 记录会让 TKLCAF.dll 崩溃（访问违例），三维模型不再渲染。
+ *          元件名常含小数点（如 BD2.5-D1.5），故只按尾部扩展名判断。
+ */
+inline QString ensureStepExtension(const QString& name) {
+    const QString trimmed = name.trimmed();  // 去除首尾空白后的模型名。
+    if (trimmed.isEmpty())
+        return trimmed;
+    if (trimmed.endsWith(QStringLiteral(".step"), Qt::CaseInsensitive) ||
+        trimmed.endsWith(QStringLiteral(".stp"), Qt::CaseInsensitive))
+        return trimmed;
+    return trimmed + QStringLiteral(".step");
+}
+
+/**
  * @brief 获取元件的 Section Key（OLE 存储键）
  * @param name 元件名称
  * @return 符合 CFB 31 字符限制的安全键名

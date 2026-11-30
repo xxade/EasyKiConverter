@@ -1,3 +1,4 @@
+#include "core/altium/readers/AltiumPcbLibReader.h"
 #include "core/ExporterFactory.h"
 #include "models/ComponentData.h"
 #include "services/ComponentCacheService.h"
@@ -929,6 +930,160 @@ private slots:
         const ExportItemStatus modelStatus = qvariant_cast<ExportItemStatus>(modelSpy.at(0).at(1));
         QCOMPARE(modelStatus.status, ExportItemStatus::Status::Failed);
         QCOMPARE(modelStatus.errorMessage, QStringLiteral("No footprint data"));
+    }
+
+    // 验证 Altium 同名同模型重复封装会被合并为一条库记录。
+    /**
+     * @brief 验证 altiumDuplicateFootprintsWithSameModelMergeIntoOneRecord 测试场景。
+     */
+    void altiumDuplicateFootprintsWithSameModelMergeIntoOneRecord() {
+        // outputDir：测试使用的文件系统路径。
+        QTemporaryDir outputDir;
+        // cacheDir：测试使用的文件系统路径。
+        QTemporaryDir cacheDir;
+        QVERIFY(outputDir.isValid());
+        QVERIFY(cacheDir.isValid());
+
+        // cache：测试使用的缓存或元器件对象。
+        ComponentCacheService* cache = ComponentCacheService::instance();
+        const QString previousCacheDir = cache->cacheDir();
+        cache->setCacheDir(cacheDir.path());
+        cache->clearAllCache();
+
+        // sharedUuid：多个元件共用的三维模型标识。
+        const QString sharedUuid = QStringLiteral("shared-step-model");
+        // stepData：测试使用的文本或数据内容。
+        const QByteArray stepData =
+            QByteArrayLiteral("ISO-10303-21;\nDATA;\nENDSEC;\nEND-ISO-10303-21;\n");
+        cache->saveModel3D(sharedUuid, stepData, QStringLiteral("step"));
+        cache->saveModel3D(
+            sharedUuid,
+            QByteArrayLiteral("#VRML V2.0 utf8\n"
+                              "Shape { geometry IndexedFaceSet { coord Coordinate { point [0 0 0, 1 0 0, 0 1 0] } "
+                              "coordIndex [0 1 2 -1] } }\n"),
+            QStringLiteral("wrl"));
+
+        // cachedData：测试使用的文本或数据内容。
+        QMap<QString, QSharedPointer<ComponentData>> cachedData;
+        for (const QString& componentId : {QStringLiteral("C_DUP1"), QStringLiteral("C_DUP2"), QStringLiteral("C_DUP3")}) {
+            // component：测试使用的缓存或元器件对象。
+            auto component = makeFootprintComponent(componentId, QStringLiteral("R0603"), QStringLiteral("R0603_MODEL"));
+            // model：测试使用的配置值或状态。
+            Model3DData model = component->footprintData()->model3D();
+            model.setUuid(sharedUuid);
+            component->footprintData()->setModel3D(model);
+            cachedData.insert(componentId, component);
+        }
+
+        // stage：测试用导出阶段。
+        FootprintExportStage stage;
+        // options：当前测试使用的导出选项。
+        ExportOptions options;
+        options.outputPath = outputDir.path();
+        options.libName = QStringLiteral("MergeLib");
+        options.targetFormat = TargetEdaFormat::Altium;
+        options.exportModel3D = true;
+        options.exportModel3DFormat = ExportOptions::MODEL_3D_FORMAT_STEP;
+        options.overwriteExistingFiles = true;
+        stage.setOptions(options);
+
+        QSignalSpy completedSpy(&stage, &FootprintExportStage::completed);
+        stage.start({QStringLiteral("C_DUP1"), QStringLiteral("C_DUP2"), QStringLiteral("C_DUP3")}, cachedData);
+
+        QVERIFY2(completedSpy.wait(3000), "Altium duplicate merge export should complete");
+        QCOMPARE(completedSpy.count(), 1);
+        QCOMPARE(completedSpy.at(0).at(0).toInt(), 3);
+        QCOMPARE(completedSpy.at(0).at(1).toInt(), 0);
+
+        // reader：读回生成的 PcbLib 校验库记录数量。
+        AltiumPcbLibReader reader;
+        QVERIFY2(reader.open(outputDir.filePath(QStringLiteral("MergeLib.PcbLib"))),
+                 qPrintable(reader.errorString()));
+        // components：测试使用的集合或列表。
+        const QVector<AltiumPcbLibReader::ComponentInfo> components = reader.components();
+        QCOMPARE(components.size(), 1);
+        QCOMPARE(components.at(0).name, QStringLiteral("R0603"));
+
+        cache->setCacheDir(previousCacheDir);
+    }
+
+    // 验证 Altium 同名但模型不同的重复封装仍会被重命名保留。
+    /**
+     * @brief 验证 altiumDuplicateFootprintsWithDifferentModelsAreRenamed 测试场景。
+     */
+    void altiumDuplicateFootprintsWithDifferentModelsAreRenamed() {
+        // outputDir：测试使用的文件系统路径。
+        QTemporaryDir outputDir;
+        // cacheDir：测试使用的文件系统路径。
+        QTemporaryDir cacheDir;
+        QVERIFY(outputDir.isValid());
+        QVERIFY(cacheDir.isValid());
+
+        // cache：测试使用的缓存或元器件对象。
+        ComponentCacheService* cache = ComponentCacheService::instance();
+        const QString previousCacheDir = cache->cacheDir();
+        cache->setCacheDir(cacheDir.path());
+        cache->clearAllCache();
+
+        const QByteArray wrlData = QByteArrayLiteral(
+            "#VRML V2.0 utf8\n"
+            "Shape { geometry IndexedFaceSet { coord Coordinate { point [0 0 0, 1 0 0, 0 1 0] } "
+            "coordIndex [0 1 2 -1] } }\n");
+        cache->saveModel3D(QStringLiteral("model-a"), QByteArrayLiteral("ISO-10303-21;\nDATA;\nMODEL-A;\nENDSEC;\nEND-ISO-10303-21;\n"),
+                           QStringLiteral("step"));
+        cache->saveModel3D(QStringLiteral("model-b"), QByteArrayLiteral("ISO-10303-21;\nDATA;\nMODEL-B;\nENDSEC;\nEND-ISO-10303-21;\n"),
+                           QStringLiteral("step"));
+        cache->saveModel3D(QStringLiteral("model-c"), QByteArrayLiteral("ISO-10303-21;\nDATA;\nMODEL-C;\nENDSEC;\nEND-ISO-10303-21;\n"),
+                           QStringLiteral("step"));
+        cache->saveModel3D(QStringLiteral("model-a"), wrlData, QStringLiteral("wrl"));
+        cache->saveModel3D(QStringLiteral("model-b"), wrlData, QStringLiteral("wrl"));
+        cache->saveModel3D(QStringLiteral("model-c"), wrlData, QStringLiteral("wrl"));
+
+        // cachedData：测试使用的文本或数据内容。
+        QMap<QString, QSharedPointer<ComponentData>> cachedData;
+        const QStringList componentIds = {QStringLiteral("C_DUP1"), QStringLiteral("C_DUP2"), QStringLiteral("C_DUP3")};
+        const QStringList modelUuids = {QStringLiteral("model-a"), QStringLiteral("model-b"), QStringLiteral("model-c")};
+        for (int i = 0; i < componentIds.size(); ++i) {  // 当前元件索引。
+            // component：测试使用的缓存或元器件对象。
+            auto component = makeFootprintComponent(componentIds.at(i), QStringLiteral("R0603"), QStringLiteral("R0603_MODEL"));
+            // model：测试使用的配置值或状态。
+            Model3DData model = component->footprintData()->model3D();
+            model.setUuid(modelUuids.at(i));
+            component->footprintData()->setModel3D(model);
+            cachedData.insert(componentIds.at(i), component);
+        }
+
+        // stage：测试用导出阶段。
+        FootprintExportStage stage;
+        // options：当前测试使用的导出选项。
+        ExportOptions options;
+        options.outputPath = outputDir.path();
+        options.libName = QStringLiteral("RenameLib");
+        options.targetFormat = TargetEdaFormat::Altium;
+        options.exportModel3D = true;
+        options.exportModel3DFormat = ExportOptions::MODEL_3D_FORMAT_STEP;
+        options.overwriteExistingFiles = true;
+        stage.setOptions(options);
+
+        QSignalSpy completedSpy(&stage, &FootprintExportStage::completed);
+        stage.start(componentIds, cachedData);
+
+        QVERIFY2(completedSpy.wait(3000), "Altium duplicate rename export should complete");
+        QCOMPARE(completedSpy.at(0).at(0).toInt(), 3);
+        QCOMPARE(completedSpy.at(0).at(1).toInt(), 0);
+
+        // reader：读回生成的 PcbLib 校验重命名后的库记录。
+        AltiumPcbLibReader reader;
+        QVERIFY2(reader.open(outputDir.filePath(QStringLiteral("RenameLib.PcbLib"))),
+                 qPrintable(reader.errorString()));
+        // components：测试使用的集合或列表。
+        const QVector<AltiumPcbLibReader::ComponentInfo> components = reader.components();
+        QCOMPARE(components.size(), 3);
+        QCOMPARE(components.at(0).name, QStringLiteral("R0603"));
+        QCOMPARE(components.at(1).name, QStringLiteral("R0603_C_DUP2"));
+        QCOMPARE(components.at(2).name, QStringLiteral("R0603_C_DUP3"));
+
+        cache->setCacheDir(previousCacheDir);
     }
 
     // 验证多个符号可以合并写入同一个符号库。
