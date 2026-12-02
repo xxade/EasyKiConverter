@@ -827,11 +827,15 @@ private slots:
 
     /**
      * @brief 元件体轮廓（IR 的 KeepOut 类，唯一来源是 EasyEDA SOLIDREGION 层 99）
-     *        写进 Altium 封装时落机械层且绝不带 ISBOARDCUTOUT：该标志会从板上
-     *        按元件本体掏洞，Keep-Out 层则会在本体下方凭空禁止布线。图元本身
-     *        保留——封装原点由图元包围盒定，删掉它会让已验收的焊盘位置移动。
+     *        写进 Altium 封装时落 Top Assembly（Mechanical 13）且绝不带
+     *        ISBOARDCUTOUT：该标志会从板上按元件本体掏洞，Keep-Out 层则会在本体
+     *        下方凭空禁止布线。Corpus-контур для сборочного чертежа в Altium
+     *        живёт на Assembly-слоях (13 top / 12 bottom) — так же рисуют
+     *        эталонные библиотеки (CAP 0805/1206/1812/2220 → MECHANICAL13).
+     *        图元本身保留——封装原点由图元包围盒定，删掉它会让已验收的焊盘位置
+     *        移动。
      */
-    void testFootprintBodyOutlineIsMechanicalNotBoardCutout() {
+    void testFootprintBodyOutlineIsAssemblyNotBoardCutout() {
         // footprint：测试用封装数据。
         IR::FootprintComponentIR footprint;
         footprint.name = QStringLiteral("BODY_OUTLINE_FIX");
@@ -895,7 +899,7 @@ private slots:
             }
         }
         QCOMPARE(regionCount, 2);
-        QCOMPARE(bodyLayer, QStringLiteral("MECHANICAL1"));
+        QCOMPARE(bodyLayer, QStringLiteral("MECHANICAL13"));
     }
 
     // 验证几何规范化器接受不同类型的空白分隔符。

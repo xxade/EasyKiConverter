@@ -183,14 +183,19 @@ inline int fromLayerTypeToAltium(IR::LayerType layer) {
             return 57;  // Mechanical 1 (library body outline)
         case IR::LayerType::KeepOut:
             // 封装里的该层来自源数据的「元件体轮廓」（EasyEDA SOLIDREGION 层 99，
-            // 唯一生产者），不是布线禁止区：Altium 没有庭院层，画到机械层是它
-            // 的忠实对应物（KiCad 侧对应 F.CrtYd）。落到 56（Keep-Out）会在每块
-            // 板上凭空禁止元件本体下方的布线，落到 ISBOARDCUTOUT 更是掏洞。
-            return 57;  // Mechanical 1（本体轮廓，无电气含义）
+            // 唯一生产者），不是布线禁止区：落到 56（Keep-Out）会在每块板上凭空
+            // 禁止元件本体下方的布线，落到 ISBOARDCUTOUT 更是掏洞。Altium  нет
+            //庭院层;物理轮廓 корпуса для сборочного чертежа живёт на Assembly:
+            // Mechanical 13 = Top Assembly (69) / Mechanical 12 = Bottom (68),
+            // что совпадает с эталонными библиотеками Altium (CAP 0805/1206/1812/
+            // 2220 рисуют корпус именно на MECHANICAL13). Слой 99 не различает
+            // стороны, а图元封装 authored для верхней → Top Assembly; Altium сам
+            // перекинет его на Bottom Assembly при размещении на нижней стороне.
+            return 69;  // Mechanical 13 = Top Assembly
         case IR::LayerType::TopAssembly:
-            return 57;  // Mechanical 1
+            return 69;  // Mechanical 13 = Top Assembly
         case IR::LayerType::BottomAssembly:
-            return 58;  // Mechanical 2
+            return 68;  // Mechanical 12 = Bottom Assembly
         case IR::LayerType::UserDefined:
             return 57;  // Mechanical 1，承载 EasyEDA Dwgs.User/Cmts.User 等用户层图元
         default:

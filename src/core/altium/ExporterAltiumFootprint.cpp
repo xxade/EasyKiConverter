@@ -225,11 +225,13 @@ AltiumPcbComponent ExporterAltiumFootprint::convertFootprint(const IR::Footprint
     // 即「元件体轮廓」（实测每件封装恰好一个，尺寸等于型号里的 L×W 本体，不含
     // 引脚：SOD-123 2.70×1.60、TO-252 6.10×6.60 无 tab、USB-C 8.94×7.32）。它
     // 照常写入——封装包围盒（进而封装原点与模型对齐）依赖它，删掉会让已验收的
-    // 焊盘位置移动；但落点必须是机械层：KiCad 侧把它画成 F.CrtYd 边线，Altium
-    // 里没有庭院层，其电气等价物是另行的 ComponentBody。此前它被写成 Keep-Out
-    // 层 + ISBOARDCUTOUT=TRUE：后者在每块板上按元件本体掏一个洞，前者会在元件
-    // 下方凭空禁止布线，两者都不是源数据的意思。封装级的真实挖空另有通道：
-    // EasyEDA HOLE 记录 → 机械孔 → 带孔焊盘。
+    // 焊盘位置移动。落点是 Top Assembly（Mechanical 13）：元件体的物理轮廓供
+    // 装配图使用，Altium 为此设有 Assembly 层（13 顶 / 12 底），参考库 Altium
+    // 同样把轮廓画在 MECHANICAL13（CAP 0805 2.00×1.27、1206 3.20×1.62、
+    // 2220 5.70×5.00）。此前它被写成 Keep-Out 层 + ISBOARDCUTOUT=TRUE：后者在
+    // 每块板上按元件本体掏一个洞，前者会在元件下方凭空禁止布线，两者都不是
+    // 源数据的意思。封装级的真实挖空另有通道：EasyEDA HOLE 记录 → 机械孔 →
+    // 带孔焊盘。
     for (const IR::FootprintRegionIR& region : data.regions) {
         component.regions.append(convertSolidRegion(region));
     }
