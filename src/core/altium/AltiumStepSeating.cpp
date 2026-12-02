@@ -99,10 +99,14 @@ QPointF toHoleFrame(const QPointF& p, const AltiumSeatingHole& hole) {
 }  // namespace
 
 std::vector<AltiumStepPoint> AltiumStepSeating::parseStepVertices(const QByteArray& stepData) {
+    // 实体引用两侧的空格可有可无：OCCT/SolidWorks 导出写成 `#1 = CARTESIAN_POINT (...)`，
+    // 紧凑 AP214 导出写成 `#26=CARTESIAN_POINT('',(-5.315E0,...))`。放宽到 \s*=\s* 是
+    // 严格超集——带空格的写法照常命中，不带空格的（此前整份模型解析为 0 顶点、
+    // seating 与 XY 对位全被跳过、元件按 DZ=0 乱坐）现在也能解析。
     static const QRegularExpression cpRe(
-        QStringLiteral("#(\\d+) = CARTESIAN_POINT\\s*\\(\\s*'[^']*'\\s*,\\s*\\(([^)]*)\\)"));
+        QStringLiteral("#(\\d+)\\s*=\\s*CARTESIAN_POINT\\s*\\(\\s*'[^']*'\\s*,\\s*\\(([^)]*)\\)"));
     static const QRegularExpression vpRe(
-        QStringLiteral("#\\d+ = VERTEX_POINT\\s*\\(\\s*'[^']*'\\s*,\\s*#(\\d+)"));
+        QStringLiteral("#\\d+\\s*=\\s*VERTEX_POINT\\s*\\(\\s*'[^']*'\\s*,\\s*#(\\d+)"));
 
     struct StepPoint3 {
         double x;
@@ -200,6 +204,15 @@ std::vector<QPointF> AltiumStepSeating::convexHull(const std::vector<QPointF>& p
 constexpr double boardThicknessMm = 1.6;
 
 /**
+ * @brief 卡扣判定容差（毫米）：单层、留在板厚以内的非实心碎片，离最近孔轴不超过
+ *        这个距离才算咬在孔周板面上的搭爪（触板停住），更远则是稀疏 BREP 本体
+ *        底面的角点（悬垂、交给整层联合判据）。
+ * @details 实测两端：G5V-2 角部卡扣 1.60mm（必须停住，否则本体沉板），PJ-316A
+ *          本体底角 10.60mm、SIM-011B 9.92mm（必须放行，否则元件悬空不贴板）。
+ */
+constexpr double latchAxisTolerance = 2.5;
+
+/**
  * @brief 退化弦截面的最小半长（毫米）。
  * @details 两点弦作为圆截面的直径采样，同时给出轴心（中点）与宽度（半长）。半长
  *          趋零时宽度信息消失——容差退化成整个孔空腔，本体上任意一个孤立顶点都能
@@ -219,14 +232,16 @@ constexpr double legAxisNoiseTolerance = 0.15;
 /**
  * @brief 碎片归属脚柱的张脚容差（毫米）：碎片质心到脚轴距离不超过脚半径 + 此值
  *        时把它算成那根脚的一部分。
- * @details 判断“这块碎片是不是某根脚的组成部分”时要留出脚张开的量——电位器 RK09
- *          的开关脚插进安装孔后向外撇 1.45mm（实测脚轴 (±5.05,0)、脚尖碎片
- *          (±5.05,±1.45)），RJ45 的变压器卡舌也偏离名义轴 1mm 级。张开的脚尖
- *          仍是脚：它悬在板背面侧，不与板上表面接触，也不该被并入“本体底缘”的
- *          整层联合判据（EC11 四枚安装爪合起来铺开 22×2.5mm，联合判据会把它们
- *          当成本体底缘，抬升 0 → 2.765mm）。
+ * @details 判断“这块碎片是不是某根脚的组成部分”时要留出脚张开的量。两端由实测
+ *          钉死：EC11 安装爪的尾端偏自己爪轴 1.31mm（爪半径 0.71），容差须 ≥0.60；
+ *          电位器 RK09 张开的开关脚尖离脚轴 1.45mm（脚半径 0.54），须 ≥0.91；
+ *          排针 HDR-TH_8P 的塑料支脚 (±10.41,0.25) 离最近针轴 (8.89,1.27) 1.83mm
+ *          （针半径 0.49），须 <1.34 才不会被误认成针的一部分——支脚宽出任何孔
+ *          （离轴 1.83mm），必须停住下降，否则元件坐到位时支脚插进板里（用户
+ *          目视 standoff 167mil，支脚最低切片恰在 −4.25mm＝167.3mil）。1.1 让
+ *          三个端点各留 ≥0.19mm 余量。
  */
-constexpr double legSplayTolerance = 2.0;
+constexpr double legSplayTolerance = 1.1;
 
 /**
  * @brief 最小有意义的对位平移（毫米）。
@@ -668,6 +683,7 @@ AltiumSeatingResult AltiumStepSeating::computeSeat(const std::vector<AltiumStepP
         bool solid = false;      ///< 柱内是否存在实心截面（凸包面积 ≥ 0.2×外接圆）。
         bool onLeg = false;      ///< 柱是否贴上某根识别出的脚（含张脚容差）。
         bool atHole = false;     ///< 柱轴是否落在某个孔的空腔内（离轴 ≤ 孔半径+噪声）。
+        bool hasSingleVertex = false;  ///< 柱内是否有单顶点碎片（纯采样残片，无宽度）。
     };
     std::vector<narrowColumn> narrowColumns;
     for (const auto& slice : slices) {
@@ -696,11 +712,13 @@ AltiumSeatingResult AltiumStepSeating::computeSeat(const std::vector<AltiumStepP
                 }
             }
             if (match == nullptr) {
-                narrowColumns.push_back({centroid, radius, slice.first, slice.first, 0.0, fragmentSolid, false, false});
+                narrowColumns.push_back({centroid, radius, slice.first, slice.first, 0.0, fragmentSolid, false,
+                                         false, hull.size() < 2});
             } else {
                 match->minZ = std::min(match->minZ, slice.first);
                 match->maxZ = std::max(match->maxZ, slice.first);
                 match->solid = match->solid || fragmentSolid;
+                match->hasSingleVertex = match->hasSingleVertex || hull.size() < 2;
             }
         }
     }
@@ -717,13 +735,22 @@ AltiumSeatingResult AltiumStepSeating::computeSeat(const std::vector<AltiumStepP
             }
         }
         for (const Leg& leg : legs) {
-            if (distance(column.centroid, leg.centroid)
-                <= column.radius + leg.hullRadius + legSplayTolerance) {
+            // 归属只看柱轴到脚轴的距离与脚自身半径：把柱的碎片半径也算进去会让
+            // HDR-TH_8P 的塑料支脚（离针轴 1.83mm，自身弦半径 1.0）被吸到相邻针
+            // (8.89,1.27) 上，从而免掉碰撞、支脚插进板里。
+            if (distance(column.centroid, leg.centroid) <= leg.hullRadius + legSplayTolerance) {
                 column.onLeg = true;
                 break;
             }
         }
     }
+    // 孔图案的凸包：落在它外面的宽碎片不可能是“没对准孔的脚”——那里没有孔可对。
+    std::vector<QPointF> holeCenters;
+    holeCenters.reserve(holes.size());
+    for (const AltiumSeatingHole& hole : holes) {
+        holeCenters.push_back(hole.center);
+    }
+    const std::vector<QPointF> holeHull = convexHull(holeCenters);
 
     // 下降首触（刚体孔通行判定）：元件沿 Z 下降到板面，切片能通过当且仅当
     // 其每个 XY 连通分量的凸包按原始坐标落在某个孔的空腔内——脚与孔按同一
@@ -807,13 +834,33 @@ AltiumSeatingResult AltiumStepSeating::computeSeat(const std::vector<AltiumStepP
             if (!fits && centerPasses && slice.first < 0.0 && column != nullptr) {
                 if (column->solid) {
                     thinBelowPlane = column->maxZ - column->minZ >= boardThicknessMm || column->atHole;
-                } else if (column->onLeg) {
-                    thinBelowPlane = column->maxZ > column->minZ
-                        || column->minZ < -boardThicknessMm;
                 } else {
-                    bodySliverVertices.insert(bodySliverVertices.end(), component.second.begin(),
-                                              component.second.end());
-                    thinBelowPlane = true;  // 暂按放行，切片末由联合判据否决。
+                    // 非实心柱：有竖向延伸、已穿出板背、或离任何孔超过卡扣容差的，
+                    // 是悬垂残片；单层、留在板厚内、贴着孔边的是咬在孔周的搭爪。
+                    const bool hangsFree = column->maxZ > column->minZ
+                        || column->minZ < -boardThicknessMm
+                        || column->axisDist > latchAxisTolerance;
+                    if (hangsFree && !column->solid && !column->atHole
+                        && column->maxZ - column->minZ >= 2.0 * boardThicknessMm
+                        && column->axisDist > 3.0 * maxHoleRadius) {
+                        // 高而窄的塑料带（延伸 ≥ 两倍板厚）且离最近孔超过 3 倍孔半径
+                        // ——那不是“没对准孔的脚”（脚错位量级在一个孔的尺度内），而是
+                        // 壳体自带的支脚/肋：排针 HDR-TH_8P 的塑料支脚 (±10.41,0.25)
+                        // 延伸 4.20mm、离最近针轴 1.83mm（3.3× 最大孔半径 Ø1.1），
+                        // 必须停住下降，否则元件坐到位时支脚插进板里 0.5mm。
+                        // 其余实体都不满足这个组合：CAP-TH 支脚延伸 3.50 但离轴 0.70
+                        // （1.4×）、0430450400 凸缘离轴 3.19（2.1×）、RJ45 R-RJ45R08P
+                        // 离轴 3.52（2.1×）、TYPE-C-24P 延伸仅 1.18、RK09 脚尖是实心柱。
+                        thinBelowPlane = false;
+                    } else if (!hangsFree) {
+                        thinBelowPlane = false;  // 搭爪：触板停住。
+                    } else if (column->onLeg) {
+                        thinBelowPlane = true;   // 脚自身的采样残片：放行。
+                    } else {
+                        bodySliverVertices.insert(bodySliverVertices.end(), component.second.begin(),
+                                                  component.second.end());
+                        thinBelowPlane = true;   // 暂按放行，切片末由联合判据否决。
+                    }
                 }
             }
 
@@ -826,8 +873,9 @@ AltiumSeatingResult AltiumStepSeating::computeSeat(const std::vector<AltiumStepP
                         slice.first, component.second.size(), componentCentroid.x(), componentCentroid.y(),
                         axisDist, fits ? "pass" : (thinBelowPlane ? "ignore" : "fail"));
                 if (column != nullptr) {
-                    fprintf(stderr, " col(ext=%.2f z=%.2f..%.2f solid=%d onLeg=%d atHole=%d)",
-                            column->maxZ - column->minZ, column->minZ, column->maxZ,
+                    fprintf(stderr, " col(colc=(%.2f,%.2f) ext=%.2f z=%.2f..%.2f solid=%d onLeg=%d atHole=%d)",
+                            column->centroid.x(), column->centroid.y(), column->maxZ - column->minZ,
+                            column->minZ, column->maxZ,
                             column->solid ? 1 : 0, column->onLeg ? 1 : 0, column->atHole ? 1 : 0);
                 }
                 fprintf(stderr, "\n");
@@ -839,15 +887,12 @@ AltiumSeatingResult AltiumStepSeating::computeSeat(const std::vector<AltiumStepP
             }
         }
         // 联合判据：非脚窄碎片合起来的足迹明显超过（>3×）任何孔的空腔 → 这一层
-        // 是本体底缘。两个限定：
-        //  · 深度只在可能栖身本体的范围（板面以下两倍板厚以内）生效：RK09 张开
-        //    的开关脚尖在 −10.5mm、CKMTW 的屏蔽卡爪在 −2.12（联合足迹 14.5，但对
-        //    最大 Ø4.5 孔只占 1.8 倍）——那是坐好后悬在板背面的脚端，不是承力面；
-        //    XKB 壳体角在 −2.50、足迹是最大孔的 4.9 倍，才是底缘。
-        //  · 倍数要显著（>3×），稀疏采样的边角合起来略大于一个孔时不足以定论
-        //    （PJ-316A 两个单点、SIM-011B 一条弦，联合面积为 0，继续放行）。
-        if (passes && !bodySliverVertices.empty() && slice.first >= -2.0 * boardThicknessMm
-            && largestHoleCavityArea > 0.0) {
+        // 是本体底缘。深度不设限：HDR-TH_8P 的塑料支脚在 −4.25（两倍板厚之外），
+        // 正是它该停住下降的地方；此前靠深度门槛挡掉的 RK09 脚尖（−10.5）、
+        // CKMTW 卡爪（−2.12）、EC11 安装爪（−2.77）如今都由 onLeg 单独放行，
+        // 进不了这个桶。倍数要显著（>3×）：稀疏采样的边角合起来略大于一个孔时
+        // 不足以定论（PJ-316A 两个单点、SIM-011B 一条弦，联合面积为 0，继续放行）。
+        if (passes && !bodySliverVertices.empty() && largestHoleCavityArea > 0.0) {
             const std::vector<QPointF> unionHull = convexHull(bodySliverVertices);
             double area = 0.0;
             for (std::size_t i = 0; i < unionHull.size(); ++i) {

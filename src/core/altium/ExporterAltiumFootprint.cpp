@@ -631,8 +631,10 @@ static bool stepVertexBounds(const QByteArray& step, double* minX, double* maxX,
         double z;
     };  // STEP 点坐标（毫米）。
 
-    // 实体实例：'#编号 = CARTESIAN_POINT('名称', (x, y, z))'。
-    static const QRegularExpression cpRe(QStringLiteral("#(\\d+) = CARTESIAN_POINT\\s*\\(\\s*'[^']*'\\s*,\\s*\\(([^)]*)\\)"));
+    // 实体实例：'#编号 = CARTESIAN_POINT('名称', (x, y, z))'。引用两侧空格可有可无
+    // （紧凑 AP214 写成 `#26=CARTESIAN_POINT('',(-5.315E0,...))`）；放宽是严格超集，
+    // 带空格的写法照常命中。坐标用 toDouble，天然支持 `E0` 科学计数。
+    static const QRegularExpression cpRe(QStringLiteral("#(\\d+)\\s*=\\s*CARTESIAN_POINT\\s*\\(\\s*'[^']*'\\s*,\\s*\\(([^)]*)\\)"));
     QHash<int, StepPoint3> points;  // 实体编号 → 坐标。
     auto cpIt = cpRe.globalMatch(QString::fromLatin1(step));
     while (cpIt.hasNext()) {
@@ -648,8 +650,8 @@ static bool stepVertexBounds(const QByteArray& step, double* minX, double* maxX,
             points.insert(match.captured(1).toInt(), {x, y, z});
     }
 
-    // 顶点实例：'#编号 = VERTEX_POINT('名称', #坐标编号)'。
-    static const QRegularExpression vpRe(QStringLiteral("#\\d+ = VERTEX_POINT\\s*\\(\\s*'[^']*'\\s*,\\s*#(\\d+)"));
+    // 顶点实例：'#编号 = VERTEX_POINT('名称', #坐标编号)'（空格同上，可有可无）。
+    static const QRegularExpression vpRe(QStringLiteral("#\\d+\\s*=\\s*VERTEX_POINT\\s*\\(\\s*'[^']*'\\s*,\\s*#(\\d+)"));
     double loX = 0.0, hiX = 0.0;  // X 上下界。
     double loY = 0.0, hiY = 0.0;  // Y 上下界。
     double loZ = 0.0, hiZ = 0.0;  // Z 上下界。

@@ -1150,6 +1150,36 @@ private slots:
         QVERIFY(qAbs(align.delta.y()) < 1e-6);  // 脚已在孔心：任何滑移都不取。
     }
 
+    void testComputeSeat_bodyRibFarFromHolesStopsDescent() {
+        // HDR-TH_8P 实测：壳体塑料支脚 (±10.41,0.25)，两顶点弦、延伸 4.20mm（≥2×
+        // 板厚）、离最近针轴 1.83mm（3.3× 最大孔半径 Ø1.1）。它不是“没对准孔的脚”
+        // ——脚错位量级在一个孔的尺度内——而是壳体自带支撑：必须停住下降，否则
+        // 元件坐到位时支脚插进板里。坐面 −4.25mm＝167.3mil（用户目视 167mil）。
+        std::vector<AltiumStepPoint> points;
+        for (double z = -7.25; z <= -1.95 + 1e-9; z += 0.65) {  // 8 根针穿过孔
+            for (const double pinX : {-8.89, -6.35, -3.81, -1.27, 1.27, 3.81, 6.35, 8.89}) {
+                points.push_back({pinX - 0.25, 1.02, z});
+                points.push_back({pinX + 0.25, 1.02, z});
+                points.push_back({pinX + 0.25, 1.52, z});
+                points.push_back({pinX - 0.25, 1.52, z});
+            }
+        }
+        for (double z = -4.25; z <= -0.05 + 1e-9; z += 0.35) {  // 支脚（两顶点弦）
+            for (const double footX : {-10.41, 10.41}) {
+                points.push_back({footX - 0.30, 0.25, z});
+                points.push_back({footX + 0.30, 0.25, z});
+            }
+        }
+        appendLeg(points, 0.0, 1.27, 4.0, 0.0, 2.0, 24);  // 本体（板面之上）
+        std::vector<AltiumSeatingHole> holes;
+        for (const double pinX : {-8.89, -6.35, -3.81, -1.27, 1.27, 3.81, 6.35, 8.89}) {
+            holes.push_back(circleHole(pinX, 1.27, 0.55));
+        }
+        const auto result = AltiumStepSeating::computeSeat(points, holes);
+        QVERIFY(result.valid);
+        QVERIFY(qAbs(result.seat - (-4.25)) < 1e-6);  // 坐面在支脚下缘。
+    }
+
     void testComputeSeat_denseCloud() {
         // 性能与稳定性：3 孔 × 300 切片 × 120 顶点 ≈ 10.8 万点。
         std::vector<AltiumStepPoint> points;
