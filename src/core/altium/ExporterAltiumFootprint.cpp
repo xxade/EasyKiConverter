@@ -420,12 +420,21 @@ AltiumPcbPad ExporterAltiumFootprint::convertPad(const IR::FootprintPadIR& pad) 
         // 通孔焊盘
         altiumPad.layer = AltiumConstants::PCB_LAYER_MULTI;
         altiumPad.holeSize = AltiumCoord::mmToRaw(pad.holeSize);
+        // 焊盘自身旋转（画布 CCW 角，Altium 渲染系与图元同一 Y 镜像约定）。IR size
+        // 是未旋转的比例，槽孔长轴角按它推得——孔与铜都随该旋转落到画面上。圆形
+        // 焊盘旋转不可见（对称），椭圆/矩形通孔焊盘缺了它会转错方向：DC 座的
+        // Ø0.9×2.6 竖槽按源数据应是横槽，安装环因此穿不过孔、被顶在板面上。
+        // 表贴焊盘不写：其铜箔形状另有源多边形，已验收库按现状目视通过，不动。
+        altiumPad.rotation = std::fmod(pad.rotation, 360.0);
+        if (altiumPad.rotation < 0.0) {
+            altiumPad.rotation += 360.0;
+        }
 
         // 槽孔检测：holeLength > holeSize 时为槽孔
         if (pad.holeLength > pad.holeSize + 0.001) {
             altiumPad.holeType = 2;  // Slot
             altiumPad.holeSlotLengthRaw = AltiumCoord::mmToRaw(pad.holeLength);
-            // 槽孔旋转：长轴方向
+            // 槽孔旋转：长轴方向（焊盘自身坐标系，未旋转的 IR size 比例给出）。
             altiumPad.holeRotation = (pad.size.height() > pad.size.width()) ? 90.0 : 0.0;
         }
     } else {
@@ -791,21 +800,24 @@ void ExporterAltiumFootprint::generateComponentBody(AltiumPcbComponent& componen
                         hole.center = frame.toStep(QPointF((pad.locationX - model.x) * 0.0254 / 10000.0,
                                                            (pad.locationY - model.y) * 0.0254 / 10000.0));
                         hole.radius = pad.holeSize * 0.0254 / 10000.0 / 2.0;
-                        if (holeDebug) {
-                            fprintf(stderr, "[holes] %s hole x=%.2f y=%.2f r=%.2f\n",
-                                    component.name.toLatin1().constData(), hole.center.x(), hole.center.y(),
-                                    hole.radius);
-                        }
                         const double slotLengthMm = pad.holeSlotLengthRaw * 0.0254 / 10000.0;
                         if (pad.holeType == 2 && slotLengthMm > hole.radius * 2.0) {
-                            // 槽孔：胶囊形，中心线段总长 = 槽总长 − 钻孔直径。
+                            // 槽孔：胶囊形，中心线段总长 = 槽总长 − 钻孔直径。渲染系
+                            // 角度 = 焊盘局部孔角 + 焊盘旋转（画布 CCW），Y 镜像取负，
+                            // 再经模型旋转帧逆投影回 STEP 系。
                             hole.shape = AltiumSeatingHole::Shape::Slot;
                             hole.segmentHalfLength = (slotLengthMm - hole.radius * 2.0) / 2.0;
-                            hole.rotationDeg = frame.angleToStep(-pad.holeRotation);
+                            hole.rotationDeg = frame.angleToStep(-(pad.holeRotation + pad.rotation));
                         } else if (pad.holeType == 1) {
                             // 方孔：边长 = 钻孔直径。
                             hole.shape = AltiumSeatingHole::Shape::Square;
-                            hole.rotationDeg = frame.angleToStep(-pad.holeRotation);
+                            hole.rotationDeg = frame.angleToStep(-(pad.holeRotation + pad.rotation));
+                        }
+                        if (holeDebug) {
+                            fprintf(stderr, "[holes] %s hole x=%.2f y=%.2f r=%.2f shape=%d slotHalf=%.2f rot=%.1f\n",
+                                    component.name.toLatin1().constData(), hole.center.x(), hole.center.y(),
+                                    hole.radius, static_cast<int>(hole.shape), hole.segmentHalfLength,
+                                    hole.rotationDeg);
                         }
                         holes.push_back(hole);
                     }

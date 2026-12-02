@@ -1092,6 +1092,39 @@ private slots:
         QVERIFY(qAbs(result.seat - (-2.5)) < 1e-6);
     }
 
+    void testComputeXYDelta_slotAxisIsFreeDirection() {
+        // 槽孔（水平轴，Ø0.6×2.6）：脚贴在槽内任何位置都算对中——沿槽轴的偏移
+        // 残差为 0（不触发平移、也不算错位），垂直槽轴的偏移才是错位。
+        auto slot = [](double x, double y) {
+            AltiumSeatingHole h;
+            h.center = QPointF(x, y);
+            h.radius = 0.3;
+            h.shape = AltiumSeatingHole::Shape::Slot;
+            h.segmentHalfLength = 1.0;
+            h.rotationDeg = 0.0;
+            return h;
+        };
+        const auto holes = std::vector<AltiumSeatingHole>{slot(-2.54, 0.0), slot(2.54, 0.0)};
+        std::vector<AltiumStepPoint> mixed;
+        appendLeg(mixed, 3.44, 0.0, 0.2, -4.0, -0.6);  // 沿槽轴偏 0.9mm：轴上，算对中
+        appendLeg(mixed, -2.54, 0.6, 0.2, -4.0, -0.6);  // 垂直槽轴偏 0.6mm > 余量：错位
+        appendLeg(mixed, 0.0, 0.0, 5.0, 0.0, 3.0, 32);
+        const auto offAxis = AltiumStepSeating::computeXYDelta(mixed, holes);
+        QVERIFY(!offAxis.valid);
+        QVERIFY(offAxis.legsPlaced == 1);               // 只有轴上那根算落进孔
+        QVERIFY(qAbs(offAxis.delta.x()) < 1e-6);        // 沿轴的自由度不催生平移
+        QVERIFY(qAbs(offAxis.delta.y()) < 1e-6);        // 单脚改善不足以移动放置
+
+        std::vector<AltiumStepPoint> needsShift;
+        appendLeg(needsShift, -2.54, 0.6, 0.2, -4.0, -0.6);
+        appendLeg(needsShift, 2.54, 0.6, 0.2, -4.0, -0.6);
+        appendLeg(needsShift, 0.0, 0.0, 5.0, 0.0, 3.0, 32);
+        const auto align = AltiumStepSeating::computeXYDelta(needsShift, holes);
+        QVERIFY(align.valid);
+        QVERIFY(qAbs(align.delta.x()) < 1e-6);
+        QVERIFY(qAbs(align.delta.y() - (-0.6)) < 1e-6);  // 只补垂直槽轴的分量
+    }
+
     void testComputeSeat_denseCloud() {
         // 性能与稳定性：3 孔 × 300 切片 × 120 顶点 ≈ 10.8 万点。
         std::vector<AltiumStepPoint> points;

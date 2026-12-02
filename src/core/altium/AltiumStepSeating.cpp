@@ -230,8 +230,46 @@ constexpr double legSplayTolerance = 2.0;
 constexpr double microDeltaMm = 0.05;
 
 /**
- * @brief 判定凸包平移到孔中心（质心对齐孔轴）后能否装进孔形状——“若脚图案与
- *          孔图案对齐则本碎片可穿孔”的测试，仅用于板面之下薄片的忽略判定。
+ * @brief 点到孔轴（槽孔=中心线段，圆/方孔=中心点）的距离。
+ * @details 脚“落进孔”的残差按孔轴量，不按孔心量：槽孔沿长轴是自由度——脚贴在
+ *          槽内任何位置都算对中（窄边贴合），只有垂直于长轴的偏移才是错位。
+ *          圆/方孔轴退化为点，距离即偏心，与旧行为一致。
+ */
+double holeAxisDistance(const QPointF& point, const AltiumSeatingHole& hole) {
+    if (hole.shape != AltiumSeatingHole::Shape::Slot) {
+        return distance(point, hole.center);
+    }
+    const double angleRad = hole.rotationDeg * M_PI / 180.0;
+    const QPointF axisUnit(std::cos(angleRad), std::sin(angleRad));
+    const QPointF a = hole.center - QPointF(axisUnit.x() * hole.segmentHalfLength,
+                                            axisUnit.y() * hole.segmentHalfLength);
+    const QPointF b = hole.center + QPointF(axisUnit.x() * hole.segmentHalfLength,
+                                            axisUnit.y() * hole.segmentHalfLength);
+    return distanceToSegment(point, a, b);
+}
+
+/**
+ * @brief 孔轴上离 point 最近的点（候选平移取最小 |δ| 时用：脚贴到槽轴，
+ *        沿槽方向的多余位移为零）。圆/方孔即孔心。
+ */
+QPointF holeAxisProjection(const QPointF& point, const AltiumSeatingHole& hole) {
+    if (hole.shape != AltiumSeatingHole::Shape::Slot) {
+        return hole.center;
+    }
+    const double angleRad = hole.rotationDeg * M_PI / 180.0;
+    const QPointF axisUnit(std::cos(angleRad), std::sin(angleRad));
+    const QPointF a = hole.center - QPointF(axisUnit.x() * hole.segmentHalfLength,
+                                            axisUnit.y() * hole.segmentHalfLength);
+    const QPointF rel = point - a;
+    const double along = std::clamp(rel.x() * axisUnit.x() + rel.y() * axisUnit.y(),
+                                    0.0, 2.0 * hole.segmentHalfLength);
+    return a + QPointF(axisUnit.x() * along, axisUnit.y() * along);
+}
+
+/**
+ * @brief 判定凸包平移到孔轴（质心投影到槽轴/孔心）后能否装进孔形状——“若脚图案
+ *          与孔图案对齐则本碎片可穿孔”的测试，仅用于板面之下薄片的忽略判定。
+ *          槽孔沿长轴取最近位置（脚贴在槽内任何一处都算），圆孔退化为孔心。
  */
 bool fitsHoleWhenCentered(const std::vector<QPointF>& hull, const AltiumSeatingHole& hole) {
     if (hull.empty() || hole.radius <= 0.0) {
@@ -244,7 +282,7 @@ bool fitsHoleWhenCentered(const std::vector<QPointF>& hull, const AltiumSeatingH
         sumY += vertex.y();
     }
     const QPointF centroid(sumX / static_cast<double>(hull.size()), sumY / static_cast<double>(hull.size()));
-    const QPointF offset = hole.center - centroid;
+    const QPointF offset = holeAxisProjection(centroid, hole) - centroid;
     for (const QPointF& vertex : hull) {
         if (!AltiumStepSeating::pointInHole(vertex + offset, hole)) {
             return false;
@@ -273,6 +311,7 @@ bool AltiumStepSeating::pointInHole(const QPointF& point, const AltiumSeatingHol
     }
     return false;
 }
+
 
 /**
  * @brief 判定切片 outline 能否按原始坐标通过孔（刚体孔通行判定，不重定位）。
@@ -806,14 +845,14 @@ AltiumXYAlign alignLegsToHoles(const std::vector<Leg>& legs, const std::vector<A
     const auto legFitsHole = [&](const QPointF& leg, double inradius, const QPointF& delta,
                                  const AltiumSeatingHole& hole) {
         const double lateralSlack = qMax(0.0, hole.radius - inradius);
-        return distance(leg + delta, hole.center) <= lateralSlack + centroidNoiseTolerance + 1e-6;
+        return holeAxisDistance(leg + delta, hole) <= lateralSlack + centroidNoiseTolerance + 1e-6;
     };
     // 脚真正穿过孔（不含过盈）：横向余量非负。用于 valid/告警——过盈的脚按轴心
     // 对齐算“落进孔”（这样错位才能被平移补偿），但它并没有真的穿过去，必须如实
     // 说出来（宽法兰压在 Ø 小孔上不能报“完美对齐”）。
     const auto legPassesHole = [&](const QPointF& leg, double inradius, const QPointF& delta,
                                    const AltiumSeatingHole& hole) {
-        return distance(leg + delta, hole.center) <= hole.radius - inradius + centroidNoiseTolerance + 1e-6;
+        return holeAxisDistance(leg + delta, hole) <= hole.radius - inradius + centroidNoiseTolerance + 1e-6;
     };
     const auto matchLegs = [&](const QPointF& delta) {
         std::vector<int> holeOwner(holes.size(), -1);  // 孔 → 脚编号（独占）。
@@ -873,8 +912,8 @@ AltiumXYAlign alignLegsToHoles(const std::vector<Leg>& legs, const std::vector<A
             if (owner == -1) {
                 continue;
             }
-            const double residual = distance(legs[static_cast<std::size_t>(owner)].centroid + delta,
-                                             holes[hole].center);
+            const double residual = holeAxisDistance(legs[static_cast<std::size_t>(owner)].centroid + delta,
+                                                     holes[hole]);
             ++q.pairs;
             sum += residual;
             if (residual <= centroidNoiseTolerance + 1e-9) {
@@ -886,11 +925,11 @@ AltiumXYAlign alignLegsToHoles(const std::vector<Leg>& legs, const std::vector<A
     };
 
     // 候选平移：δ=0（当前放置——已对齐的均匀库同覆盖取最小 |δ|，零位移胜出）
-    // + 每对“孔 − 脚质心”（脚中心落在孔中心的必要平移；若存在完全对齐方案，
-    // 其 δ 必在其中之一——完全对齐时每个脚都落在某个孔中心）+ 各脚“最近孔 −
-    // 脚”向量的分量中位数（对称脚图案的整体错位：脚绕中心两侧偏移方向相反时
-    // {孔 − 脚} 候选里没有只对齐一个分轴的平移——PJ-313 脚 y 对称偏 0.27、x 统
-    // 一偏 0.35，中位数给出 (-0.35, 0)）。
+    // + 每对“孔轴投影 − 脚质心”（脚落在孔轴上的必要平移；槽孔取轴上最近点，
+    // 沿槽方向的多余位移为零——若存在完全对齐方案，其 δ 必在其中之一）+ 各脚
+    // “最近孔轴 − 脚”向量的分量中位数（对称脚图案的整体错位：脚绕中心两侧偏移
+    // 方向相反时 {孔 − 脚} 候选里没有只对齐一个分轴的平移——PJ-313 脚 y 对称偏
+    // 0.27、x 统一偏 0.35，中位数给出 (-0.35, 0)）。
     std::vector<QPointF> candidates;
     candidates.reserve(legs.size() * holes.size() + 2);
     const auto addCandidate = [&](const QPointF& candidate) {
@@ -907,7 +946,7 @@ AltiumXYAlign alignLegsToHoles(const std::vector<Leg>& legs, const std::vector<A
     addCandidate(QPointF(0.0, 0.0));
     for (const Leg& leg : legs) {
         for (const AltiumSeatingHole& hole : holes) {
-            addCandidate(hole.center - leg.centroid);
+            addCandidate(holeAxisProjection(leg.centroid, hole) - leg.centroid);
         }
     }
     {
@@ -916,15 +955,16 @@ AltiumXYAlign alignLegsToHoles(const std::vector<Leg>& legs, const std::vector<A
             const AltiumSeatingHole* nearest = nullptr;
             double nearestDist = std::numeric_limits<double>::max();
             for (const AltiumSeatingHole& hole : holes) {
-                const double d = distance(leg.centroid, hole.center);
+                const double d = holeAxisDistance(leg.centroid, hole);
                 if (d < nearestDist) {
                     nearestDist = d;
                     nearest = &hole;
                 }
             }
             if (nearest != nullptr) {
-                offsetX.push_back(nearest->center.x() - leg.centroid.x());
-                offsetY.push_back(nearest->center.y() - leg.centroid.y());
+                const QPointF projection = holeAxisProjection(leg.centroid, *nearest);
+                offsetX.push_back(projection.x() - leg.centroid.x());
+                offsetY.push_back(projection.y() - leg.centroid.y());
             }
         }
         if (!offsetX.empty()) {
@@ -1053,7 +1093,7 @@ AltiumXYAlign alignLegsToHoles(const std::vector<Leg>& legs, const std::vector<A
                 std::size_t nearest = 0;
                 double nearestAxis = std::numeric_limits<double>::max();
                 for (std::size_t hole = 0; hole < holes.size(); ++hole) {
-                    const double d = distance(legs[leg].centroid + delta, holes[hole].center);
+                    const double d = holeAxisDistance(legs[leg].centroid + delta, holes[hole]);
                     if (d < nearestAxis) {
                         nearestAxis = d;
                         nearest = hole;
