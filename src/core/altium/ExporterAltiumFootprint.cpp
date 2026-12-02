@@ -863,6 +863,54 @@ void ExporterAltiumFootprint::generateComponentBody(AltiumPcbComponent& componen
                     seatingHoles = buildHoles();
                 }
             }
+            // SMD 端子自检（只报告、不移动）：模型底面接触带应触及焊盘。只有当
+            // “换一个轴向就全对上了”才告警——那是可证伪的陈述（存储的 ROTZ 与
+            // 焊盘图案不符，如 IND-SMD_4P-L12.2：当前朝向八个端子一个盘都不沾，
+            // 而某个 ΔROTZ 全沾）；各朝向都对不上的情况沉默，理由见
+            // checkSmdTerminals 文档。是否据此改放置由可见性验收决定，这里不猜。
+            if (!hasThroughHolePad) {
+                std::vector<AltiumSmdPadRect> padRects;
+                padRects.reserve(static_cast<std::size_t>(component.pads.size()));
+                for (const auto& pad : component.pads) {
+                    AltiumSmdPadRect rect;
+                    rect.center = QPointF(pad.locationX, pad.locationY) * (0.0254 / 10000.0);
+                    rect.halfX = pad.sizeTopX * (0.0254 / 10000.0) / 2.0;
+                    rect.halfY = pad.sizeTopY * (0.0254 / 10000.0) / 2.0;
+                    rect.rotDeg = pad.rotation;
+                    rect.round = pad.shapeTop == 1;
+                    padRects.push_back(rect);
+                }
+                const AltiumSmdTerminalCheck smdCheck = AltiumStepSeating::checkSmdTerminals(
+                    stepVertices, frame, QPointF(model.x, model.y) * (0.0254 / 10000.0), padRects);
+                if (std::getenv("EKC_SEAT_DEBUG") != nullptr) {
+                    fprintf(stderr, "[smdchk] %s band-skipped=%d touched=%zu/%zu best-alt ROTZ+%d->%zu "
+                                    "(variants=%d)\n",
+                            component.name.toLatin1().constData(), smdCheck.skipped ? 1 : 0,
+                            smdCheck.padsTouched, smdCheck.padsTotal, smdCheck.altDeg,
+                            smdCheck.altTouched, smdCheck.altVariants);
+                }
+                if (!smdCheck.skipped && smdCheck.padsTouched * 2 < smdCheck.padsTotal
+                    && smdCheck.altDeg != 0 && smdCheck.altTouched * 2 >= smdCheck.padsTotal) {
+                    // 只有当“换一个轴向就全对上了”时才开口：那是可证伪的陈述
+                    // （存储的 ROTZ 与焊盘图案不符）。各朝向都对不上的情况保持
+                    // 沉默——底部接触带常常只是壳体塑料缘（SIM 座 82 顶点围成一圈，
+                    // 真正的触点在 z=+0.24 落在盘上），顶点采样无法区分“缘”与
+                    // “错位的端子”，报出来是噪声。数字仍留在 [smdchk] 调试行里。
+                    if (smdCheck.altVariants == 1) {
+                        fprintf(stderr, "[warn] %s SMD terminals: %zu/%zu pads touched; ROTZ+%d would "
+                                        "touch %zu/%zu (stored model orientation does not match pads)\n",
+                                component.name.toLatin1().constData(), smdCheck.padsTouched,
+                                smdCheck.padsTotal, smdCheck.altDeg, smdCheck.altTouched,
+                                smdCheck.padsTotal);
+                    } else {
+                        fprintf(stderr, "[warn] %s SMD terminals: %zu/%zu pads touched; ROTZ+%d and %d "
+                                        "other orientations tie at %zu/%zu - ambiguous, not moved\n",
+                                component.name.toLatin1().constData(), smdCheck.padsTouched,
+                                smdCheck.padsTotal, smdCheck.altDeg, smdCheck.altVariants - 1,
+                                smdCheck.altTouched, smdCheck.padsTotal);
+                    }
+                }
+            }
         }
         // 孔通行 seating（独立几何模块，下降首触）：坐面 = 最低不可通过孔的切片。
         const AltiumSeatingResult seatingResult =

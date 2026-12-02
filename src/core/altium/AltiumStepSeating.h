@@ -68,6 +68,29 @@ struct AltiumSeatingResult {
 };
 
 /**
+ * @brief SMD 焊盘矩形（Altium 渲染坐标系，毫米）。
+ */
+struct AltiumSmdPadRect {
+    QPointF center;      ///< 焊盘中心。
+    double halfX = 0.0;  ///< 焊盘局部 X 向半宽。
+    double halfY = 0.0;  ///< 焊盘局部 Y 向半宽。
+    double rotDeg = 0.0; ///< 焊盘旋转角（渲染系，度，逆时针）。
+    bool round = false;  ///< 圆形焊盘（半径 = halfX，忽略旋转角）。
+};
+
+/**
+ * @brief SMD「端子 ↔ 焊盘」自检结果（只报告，不改变放置）。
+ */
+struct AltiumSmdTerminalCheck {
+    bool skipped = false;         ///< 接触带太稀疏，无法可信判定（如球栅切点）。
+    std::size_t padsTotal = 0;    ///< 参与判定的焊盘数。
+    std::size_t padsTouched = 0;  ///< 当前朝向下被接触带触及的焊盘数。
+    int altDeg = 0;               ///< 最优替代轴向朝向 ΔROTZ（90/180/270）；无更优为 0。
+    std::size_t altTouched = 0;   ///< 替代朝向下的触及数。
+    int altVariants = 0;          ///< 达到该触及数的替代朝向个数；>1 意味着朝向不唯一。
+};
+
+/**
  * @brief XY 自动对位的结果（孔↔脚图案刚体平移的全候选搜索结果）。
  */
 struct AltiumXYAlign {
@@ -161,6 +184,28 @@ public:
      */
     static AltiumSeatingResult computeSeat(const std::vector<AltiumStepPoint>& points,
                                            const std::vector<AltiumSeatingHole>& holes);
+
+    /**
+     * @brief SMD 端子自检：模型底面接触带（z ≤ 最低顶点 + 0.05mm）应触及焊盘。
+     * @details 接触带是回流焊端子的着板足迹；四个轴向朝向（ΔROTZ = 0/90/180/270）
+     *          各算一次触及数，供调用方判断“换一个朝向就对上了”——那是唯一可证伪
+     *          的陈述（存储的 ROTZ 与焊盘图案不符，如 IND-SMD_4P-L12.2：八个端子
+     *          落在 y=±6.1 棱线上，当前朝向一个盘都不沾）。各朝向都对不上时保持
+     *          沉默：底部常常只是壳体塑料缘（SIM 座 82 顶点围成一圈，真触点在
+     *          z=+0.24 落在盘上），顶点采样区分不了“缘”与“错位端子”，报出来是噪声。
+     *          接触带顶点数少于 max(4, 焊盘数) 时跳过——球栅/切点模型没有可靠的
+     *          端子足迹。altVariants 记下达到最优触及数的替代朝向个数：方形图案
+     *          下 90° 与 270° 常常并列，此时不存在唯一答案。
+     *          结果只用于告警，不改变放置。
+     * @param vertices 模型顶点（STEP 坐标系，毫米）。
+     * @param frame 模型放置的平面投影框架。
+     * @param modelXyMm 模型 XY 平移（毫米，渲染系）。
+     * @param pads 焊盘矩形（渲染系，毫米）。
+     */
+    static AltiumSmdTerminalCheck checkSmdTerminals(const std::vector<AltiumStepPoint>& vertices,
+                                                    const AltiumModelFrame& frame,
+                                                    const QPointF& modelXyMm,
+                                                    const std::vector<AltiumSmdPadRect>& pads);
 
     /**
      * @brief XY 自动对位：板面之下（Z<0）的脚截面聚成脚柱（实心判定 凸包面积 ≥

@@ -1197,6 +1197,116 @@ private slots:
         QVERIFY(qAbs(result.seat - 0.0) < 1e-6);  // 无凸缘 → 本体底面回退
     }
 
+    void testCheckSmdTerminals_healthyPatternTouchesAllPads() {
+        // 正常封装：接触带落在两块焊盘上（一方一圆）→ 全部触及，无替代朝向；
+        // 带外顶点（本体高处）不参与判定。
+        std::vector<AltiumStepPoint> points;
+        for (double x : {-4.5, -4.0, -3.6}) {
+            points.push_back({x, 0.0, 0.0});
+            points.push_back({x, 0.0, 0.3});
+        }
+        for (double x : {3.6, 4.0, 4.5}) {
+            points.push_back({x, 0.0, 0.0});
+            points.push_back({x, 0.0, 0.3});
+        }
+        points.push_back({0.0, 0.0, 1.0});
+        const std::vector<AltiumSmdPadRect> pads = {
+            {{-4.0, 0.0}, 1.0, 2.1, 0.0, false},
+            {{4.0, 0.0}, 1.0, 1.0, 0.0, true}};
+        const auto check = AltiumStepSeating::checkSmdTerminals(
+            points, AltiumStepSeating::modelFrame(0, 0, 0), QPointF(0.0, 0.0), pads);
+        QVERIFY(!check.skipped);
+        QCOMPARE(check.padsTotal, 2u);
+        QCOMPARE(check.padsTouched, 2u);
+        QCOMPARE(check.altDeg, 0);
+    }
+
+    void testCheckSmdTerminals_indLikeNoOrientationMatches() {
+        // 端子落在棱线上的封装（IND-SMD_4P-L12.2 的坏图案同类）：0/90/180/270 四种
+        // 轴向朝向都没有端子进盘 → altDeg=0，调用方据此保持沉默（区分不了
+        // “壳体塑料缘”与“错位的端子”，见 checkSmdTerminals 文档）。
+        std::vector<AltiumStepPoint> points;
+        const double ts[4] = {-2.5, -0.8, 0.8, 2.5};
+        for (double t : ts) {
+            points.push_back({t, 6.1, 0.0});
+            points.push_back({t, -6.1, 0.0});
+            points.push_back({6.1, t, 0.0});
+            points.push_back({-6.1, t, 0.0});
+        }
+        const std::vector<AltiumSmdPadRect> pads = {
+            {{4.5, 1.65}, 1.0, 2.1, 0.0, false},
+            {{4.5, -1.65}, 1.0, 2.1, 0.0, false},
+            {{-4.5, -1.65}, 1.0, 2.1, 0.0, false},
+            {{-4.5, 1.65}, 1.0, 2.1, 0.0, false}};
+        const auto check = AltiumStepSeating::checkSmdTerminals(
+            points, AltiumStepSeating::modelFrame(0, 0, 0), QPointF(0.0, 0.0), pads);
+        QVERIFY(!check.skipped);
+        QCOMPARE(check.padsTotal, 4u);
+        QCOMPARE(check.padsTouched, 0u);
+        QCOMPARE(check.altDeg, 0);
+    }
+
+    void testCheckSmdTerminals_storedOrientationSwapped180() {
+        // 存储朝向反置的封装（TO-252 类）：端子图案要 ΔROTZ=180 才落进焊盘。
+        // 当前朝向只有大铜盘被蹭到（错位碰巧压盘），替代朝向全部触及 ——
+        // 告警文案的「ROTZ+180 会触及 n/n」增量提示由此而来。
+        std::vector<AltiumStepPoint> points;
+        points.push_back({3.84, 2.29, 0.0});
+        points.push_back({4.20, 2.29, 0.0});
+        points.push_back({3.84, -2.29, 0.0});
+        points.push_back({4.20, -2.29, 0.0});
+        points.push_back({-3.40, 0.0, 0.0});
+        points.push_back({-2.60, 0.0, 0.0});
+        const std::vector<AltiumSmdPadRect> pads = {
+            {{-3.84, 2.29}, 1.205, 0.49, 0.0, false},
+            {{-3.84, -2.29}, 1.205, 0.49, 0.0, false},
+            {{3.0, 0.0}, 2.855, 2.775, 0.0, false}};
+        const auto check = AltiumStepSeating::checkSmdTerminals(
+            points, AltiumStepSeating::modelFrame(0, 0, 0), QPointF(0.0, 0.0), pads);
+        QVERIFY(!check.skipped);
+        QCOMPARE(check.padsTotal, 3u);
+        QCOMPARE(check.padsTouched, 1u);
+        QCOMPARE(check.altDeg, 180);
+        QCOMPARE(check.altTouched, 3u);
+    }
+
+    void testCheckSmdTerminals_tieVariantsReportedAmbiguous() {
+        // 方形对称封装（IND 类 12.2×12.2）：90° 与 270° 同样好——触及数相等，
+        // altVariants=2，告警必须说「неоднозначно」而不是推荐某一个朝向。
+        std::vector<AltiumStepPoint> points;
+        for (double t : {-2.5, 2.5}) {
+            points.push_back({t, 4.5, 0.0});   // 端子在上下棱边 → 90/270 都落到 x=±4.5
+            points.push_back({t, -4.5, 0.0});
+        }
+        const std::vector<AltiumSmdPadRect> pads = {
+            {{4.5, 1.65}, 1.0, 2.1, 0.0, false},
+            {{4.5, -1.65}, 1.0, 2.1, 0.0, false},
+            {{-4.5, -1.65}, 1.0, 2.1, 0.0, false},
+            {{-4.5, 1.65}, 1.0, 2.1, 0.0, false}};
+        const auto check = AltiumStepSeating::checkSmdTerminals(
+            points, AltiumStepSeating::modelFrame(0, 0, 0), QPointF(0.0, 0.0), pads);
+        QVERIFY(!check.skipped);
+        QCOMPARE(check.padsTouched, 0u);
+        QCOMPARE(check.altDeg, 90);
+        QCOMPARE(check.altTouched, 4u);
+        QCOMPARE(check.altVariants, 2);
+    }
+
+    void testCheckSmdTerminals_sparseBandSkipped() {
+        // 球栅/切点采样：接触带只有 2 个顶点（< max(4, 焊盘数)），不可信 ——
+        // 跳过，不产生告警。
+        std::vector<AltiumStepPoint> points = {
+            {-1.0, -1.0, 0.0}, {1.0, 1.0, 0.0}, {0.0, 0.0, 2.0}, {0.5, 0.5, 1.5}};
+        const std::vector<AltiumSmdPadRect> pads = {
+            {{-1.0, -1.0}, 0.3, 0.3, 0.0, false},
+            {{1.0, -1.0}, 0.3, 0.3, 0.0, false},
+            {{-1.0, 1.0}, 0.3, 0.3, 0.0, false},
+            {{1.0, 1.0}, 0.3, 0.3, 0.0, false}};
+        const auto check = AltiumStepSeating::checkSmdTerminals(
+            points, AltiumStepSeating::modelFrame(0, 0, 0), QPointF(0.0, 0.0), pads);
+        QVERIFY(check.skipped);
+    }
+
     void testConvexHull_duplicatePoints() {
         std::vector<QPointF> points = {{0, 0}, {0, 0}, {10, 0}, {10, 0}, {10, 10}, {0, 10}};
         const auto hull = AltiumStepSeating::convexHull(points);

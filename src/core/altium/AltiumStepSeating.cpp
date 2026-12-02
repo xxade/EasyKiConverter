@@ -1456,4 +1456,88 @@ AltiumXYAlign AltiumStepSeating::computeXYDelta(const std::vector<AltiumStepPoin
     return chosen;
 }
 
+AltiumSmdTerminalCheck AltiumStepSeating::checkSmdTerminals(
+    const std::vector<AltiumStepPoint>& vertices,
+    const AltiumModelFrame& frame,
+    const QPointF& modelXyMm,
+    const std::vector<AltiumSmdPadRect>& pads)
+{
+    AltiumSmdTerminalCheck result;
+    result.padsTotal = pads.size();
+    if (pads.empty() || vertices.empty()) {
+        result.skipped = true;
+        return result;
+    }
+    double zMin = std::numeric_limits<double>::max();
+    for (const AltiumStepPoint& vertex : vertices) {
+        zMin = std::min(zMin, vertex.z);
+    }
+    std::vector<AltiumStepPoint> band;
+    for (const AltiumStepPoint& vertex : vertices) {
+        if (vertex.z <= zMin + 0.05) {
+            band.push_back(vertex);
+        }
+    }
+    // 接触带太稀疏（球栅切点、退化底面采样）就没有可信的端子足迹可言。
+    if (band.size() < std::max<std::size_t>(4, pads.size())) {
+        result.skipped = true;
+        return result;
+    }
+    constexpr double padTouchToleranceMm = 0.15;  // 与脚轴噪声容差同一档。
+    const auto touched = [&](double deltaDeg) {
+        const double rad = deltaDeg * M_PI / 180.0;
+        const double cs = std::cos(rad);
+        const double sn = std::sin(rad);
+        std::size_t hit = 0;
+        for (const AltiumSmdPadRect& pad : pads) {
+            const double prot = -pad.rotDeg * M_PI / 180.0;
+            const double pc = std::cos(prot);
+            const double ps = std::sin(prot);
+            bool any = false;
+            for (const AltiumStepPoint& vertex : band) {
+                // ΔROTZ 作用在 STEP 平面（rx=ry=0 时与 Altium 先转 Z 再投影
+                // 严格等价；镜像框架下语义本就随作者约定漂移）。
+                const QPointF rotated(vertex.x * cs - vertex.y * sn, vertex.x * sn + vertex.y * cs);
+                const QPointF r = frame.toRender(rotated) + modelXyMm;
+                const QPointF d = r - pad.center;
+                if (pad.round) {
+                    if (std::hypot(d.x(), d.y()) <= pad.halfX + padTouchToleranceMm) {
+                        any = true;
+                        break;
+                    }
+                } else {
+                    const QPointF local(d.x() * pc - d.y() * ps, d.x() * ps + d.y() * pc);
+                    if (std::abs(local.x()) <= pad.halfX + padTouchToleranceMm
+                        && std::abs(local.y()) <= pad.halfY + padTouchToleranceMm) {
+                        any = true;
+                        break;
+                    }
+                }
+            }
+            if (any) {
+                ++hit;
+            }
+        }
+        return hit;
+    };
+    result.padsTouched = touched(0.0);
+    for (const int deg : {90, 180, 270}) {
+        const std::size_t alt = touched(static_cast<double>(deg));
+        if (alt > result.altTouched) {
+            result.altTouched = alt;
+            result.altDeg = deg;
+            result.altVariants = 1;
+        } else if (alt == result.altTouched && alt > 0) {
+            ++result.altVariants;
+        }
+    }
+    if (result.altTouched <= result.padsTouched) {
+        // 替代朝毫不更好：不存在“换个朝向就对上了”的解释。
+        result.altDeg = 0;
+        result.altTouched = result.padsTouched;
+        result.altVariants = 0;
+    }
+    return result;
+}
+
 }  // namespace EasyKiConverter
