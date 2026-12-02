@@ -209,14 +209,22 @@ constexpr double boardThicknessMm = 1.6;
 constexpr double chordMinHalfLength = 0.05;
 
 /**
+ * @brief 脚轴↔孔轴的质心中位数网格抖动容差（毫米）。
+ * @details 脚柱质心取各切片碎片质心的中位数，稀疏网格下仍有 ±0.15mm 的抖动；
+ *          “脚落进孔”（XY 对位）与“柱贴上已落进孔的脚”（下降首触）共用这一个
+ *          容差，两处判定不打架。
+ */
+constexpr double legAxisNoiseTolerance = 0.15;
+
+/**
  * @brief 碎片归属脚柱的张脚容差（毫米）：碎片质心到脚轴距离不超过脚半径 + 此值
  *        时把它算成那根脚的一部分。
- * @details collectLegs 的聚组容差（半径和 + 0.35）把同一根垂直脚的切片拢在一起；
- *          判断“这块碎片是不是某根脚的组成部分”时要留出脚张开的量——电位器
- *          RK09 的开关脚插进安装孔后向外撇 1.45mm（实测脚轴 (±5.05,0)、脚尖碎片
- *          (±5.05,±1.45)），RJ45 的变压器卡舌也偏离名义轴 1 mm 级。张开的脚尖
- *          仍是脚：它悬在板背面侧，不与板上表面接触。2mm 把 RK09 的 1.45mm 张脚
- *          收进来，同时把 XKB 本体壳角（离任何脚轴 2.08mm）留在外面。
+ * @details 判断“这块碎片是不是某根脚的组成部分”时要留出脚张开的量——电位器 RK09
+ *          的开关脚插进安装孔后向外撇 1.45mm（实测脚轴 (±5.05,0)、脚尖碎片
+ *          (±5.05,±1.45)），RJ45 的变压器卡舌也偏离名义轴 1mm 级。张开的脚尖
+ *          仍是脚：它悬在板背面侧，不与板上表面接触，也不该被并入“本体底缘”的
+ *          整层联合判据（EC11 四枚安装爪合起来铺开 22×2.5mm，联合判据会把它们
+ *          当成本体底缘，抬升 0 → 2.765mm）。
  */
 constexpr double legSplayTolerance = 2.0;
 
@@ -425,6 +433,25 @@ std::map<double, std::map<std::size_t, std::vector<QPointF>>> sliceComponents(co
 }
 
 /**
+ * @brief 判定点是否落在凸多边形内（含边界）。凸包按逆时针给出，逐边叉积同号即可。
+ */
+bool pointInConvexPolygon(const QPointF& point, const std::vector<QPointF>& polygon) {
+    const std::size_t n = polygon.size();
+    if (n < 3) {
+        return false;
+    }
+    for (std::size_t i = 0; i < n; ++i) {
+        const QPointF& a = polygon[i];
+        const QPointF& b = polygon[(i + 1) % n];
+        const double cross = (b.x() - a.x()) * (point.y() - a.y()) - (b.y() - a.y()) * (point.x() - a.x());
+        if (cross < -1e-9) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/**
  * @brief outline 凸包的质心（退化 outline 的质心即其唯一点）。
  */
 QPointF hullCentroid(const std::vector<QPointF>& hull) {
@@ -616,9 +643,8 @@ AltiumSeatingResult AltiumStepSeating::computeSeat(const std::vector<AltiumStepP
     // 碎片（耳片角点、脚尖点）单独判定。切片内按 XY 连通分量分组。
     const auto slices = sliceComponents(points, channelThreshold(holes));
 
-    // 脚柱识别（与 XY 自动对位同一判据，含稀疏网格的直径采样弦）：板面之下的
-    // 碎片只有落在某根脚轴上（±张脚容差）才可能是“悬在板下的脚”，其余窄碎片是
-    // 本体底面的采样残片。
+    // 脚柱识别（与 XY 自动对位同一判据，含稀疏网格的直径采样弦）：板面之下的碎片
+    // 只有贴上某根脚（±张脚容差）才可能是“悬在板下的脚”，不参与整层联合判据。
     double maxHoleRadius = 0.0;
     double largestHoleCavityArea = 0.0;
     for (const AltiumSeatingHole& hole : holes) {
@@ -638,7 +664,10 @@ AltiumSeatingResult AltiumStepSeating::computeSeat(const std::vector<AltiumStepP
         double radius = 0.0;
         double minZ = 0.0;
         double maxZ = 0.0;
-        bool onLeg = false;  ///< 柱轴是否落在某根识别出的脚上（含 ±2mm 张脚容差）。
+        double axisDist = 0.0;   ///< 柱轴到最近孔轴的距离（聚柱完成后算）。
+        bool solid = false;      ///< 柱内是否存在实心截面（凸包面积 ≥ 0.2×外接圆）。
+        bool onLeg = false;      ///< 柱是否贴上某根识别出的脚（含张脚容差）。
+        bool atHole = false;     ///< 柱轴是否落在某个孔的空腔内（离轴 ≤ 孔半径+噪声）。
     };
     std::vector<narrowColumn> narrowColumns;
     for (const auto& slice : slices) {
@@ -647,21 +676,18 @@ AltiumSeatingResult AltiumStepSeating::computeSeat(const std::vector<AltiumStepP
         }
         for (const auto& component : slice.second) {
             const std::vector<QPointF> hull = convexHull(component.second);
-            bool centerPasses = false;
-            for (const AltiumSeatingHole& hole : holes) {
-                if (fitsHoleWhenCentered(hull, hole)) {
-                    centerPasses = true;
-                    break;
-                }
-            }
-            if (!centerPasses) {
-                continue;  // 宽碎片：本来就是一律碰撞，不必聚柱。
-            }
             const QPointF centroid = hullCentroid(hull);
             double radius = 0.0;
             for (const QPointF& vertex : hull) {
                 radius = std::max(radius, distance(vertex, centroid));
             }
+            double hullArea = 0.0;
+            for (std::size_t i = 0; i < hull.size(); ++i) {
+                hullArea += hull[i].x() * hull[(i + 1) % hull.size()].y()
+                    - hull[i].y() * hull[(i + 1) % hull.size()].x();
+            }
+            hullArea = std::abs(hullArea) / 2.0;
+            const bool fragmentSolid = radius > 0.0 && hullArea >= 0.2 * M_PI * radius * radius;
             narrowColumn* match = nullptr;
             for (narrowColumn& column : narrowColumns) {
                 if (distance(centroid, column.centroid) <= radius + column.radius + 0.35) {
@@ -670,14 +696,26 @@ AltiumSeatingResult AltiumStepSeating::computeSeat(const std::vector<AltiumStepP
                 }
             }
             if (match == nullptr) {
-                narrowColumns.push_back({centroid, radius, slice.first, slice.first, false});
+                narrowColumns.push_back({centroid, radius, slice.first, slice.first, 0.0, fragmentSolid, false, false});
             } else {
                 match->minZ = std::min(match->minZ, slice.first);
                 match->maxZ = std::max(match->maxZ, slice.first);
+                match->solid = match->solid || fragmentSolid;
             }
         }
     }
     for (narrowColumn& column : narrowColumns) {
+        double axisDist = std::numeric_limits<double>::max();
+        for (const AltiumSeatingHole& hole : holes) {
+            axisDist = std::min(axisDist, holeAxisDistance(column.centroid, hole));
+        }
+        column.axisDist = axisDist;
+        for (const AltiumSeatingHole& hole : holes) {
+            if (holeAxisDistance(column.centroid, hole) <= hole.radius + legAxisNoiseTolerance + 1e-6) {
+                column.atHole = true;
+                break;
+            }
+        }
         for (const Leg& leg : legs) {
             if (distance(column.centroid, leg.centroid)
                 <= column.radius + leg.hullRadius + legSplayTolerance) {
@@ -711,6 +749,7 @@ AltiumSeatingResult AltiumStepSeating::computeSeat(const std::vector<AltiumStepP
 
         bool passes = true;
         std::vector<QPointF> bodySliverVertices;  // 本切片内不属于任何脚的窄碎片。
+        const std::vector<QPointF>* blocker = nullptr;  // 触发本切片碰撞的那块碎片。
         for (const auto& component : components) {
             bool fits = false;
             for (const AltiumSeatingHole& hole : holes) {
@@ -747,12 +786,30 @@ AltiumSeatingResult AltiumStepSeating::computeSeat(const std::vector<AltiumStepP
                     }
                 }
             }
-            // 宽碎片（leg extension 凸缘、球头、耳片宽弦）装不进任何孔，一律碰撞；
-            // 板面之上的碎片同样一律碰撞（板的下表面以上才有“触板”一说）。
+            // 例外按“柱”分级，不按碎片：
+            //  · 柱有实心截面：只有延伸 ≥ 板厚才是真正穿过板的柱子（长脚、错位脚、
+            //    过盈宽刃脚 PJ-313 1.23mm 刀穿 Ø0.8 孔），悬在板背侧不限制下降。延伸
+            //    不足板厚的实心截面不可能是穿过整块板的柱子，而是本体的一段——RJ45
+            //    屏蔽卡扣 11 顶点延伸 0.40mm、IDC 开关凸缘 16 顶点延伸 0.51mm、DIP
+            //    凸缘 0.23mm、球头 0.40mm——触板停住，坐面落在该柱最低的切片（下降
+            //    先碰到它的下缘）：0430450400 凸缘跨 −3.94…−3.43 → −3.94＝155mil，
+            //    HR851178A 卡扣柱最低切片 −6.825 → 269mil（用户目视 260–270）。
+            //  · 柱没有实心截面（整根都是点/弦的稀疏采样残片）且贴上某根脚（EC11
+            //    安装爪、RK09 张开的脚尖、CKMTW 卡爪，张脚容差内）→ 有竖向延伸或已
+            //    穿出板背就放行。
+            //  · 既非脚又没有实心截面：汇入整层联合判据——合起来铺满超过最大孔空腔
+            //    三倍的是本体底缘（XKB 壳角 −2.50 铺开 6×14mm），零星点/弦（联合面积
+            //    为 0：PJ-316A 本体角、SIM-011B 一条弦）放行。单层、留在板厚内、
+            //    贴着孔边的搭爪（G5V-2 角部卡扣，延伸 0）在这一步不满足前两条，
+            //    联合判据也放过它吗？不——它贴上脚，走第二条：延伸 0 且未穿出板背
+            //    → 触板停住，否则本体沉入板下。
             bool thinBelowPlane = false;
             if (!fits && centerPasses && slice.first < 0.0 && column != nullptr) {
-                if (column->onLeg) {
-                    thinBelowPlane = column->maxZ > column->minZ || column->minZ < -boardThicknessMm;
+                if (column->solid) {
+                    thinBelowPlane = column->maxZ - column->minZ >= boardThicknessMm || column->atHole;
+                } else if (column->onLeg) {
+                    thinBelowPlane = column->maxZ > column->minZ
+                        || column->minZ < -boardThicknessMm;
                 } else {
                     bodySliverVertices.insert(bodySliverVertices.end(), component.second.begin(),
                                               component.second.end());
@@ -765,12 +822,19 @@ AltiumSeatingResult AltiumStepSeating::computeSeat(const std::vector<AltiumStepP
                 for (const AltiumSeatingHole& hole : holes) {
                     axisDist = std::min(axisDist, distance(componentCentroid, hole.center));
                 }
-                fprintf(stderr, "[slice] z=%.3f comp n=%zu cx=%.2f cy=%.2f axisDist=%.2f %s\n",
+                fprintf(stderr, "[slice] z=%.3f comp n=%zu cx=%.2f cy=%.2f axisDist=%.2f %s",
                         slice.first, component.second.size(), componentCentroid.x(), componentCentroid.y(),
                         axisDist, fits ? "pass" : (thinBelowPlane ? "ignore" : "fail"));
+                if (column != nullptr) {
+                    fprintf(stderr, " col(ext=%.2f z=%.2f..%.2f solid=%d onLeg=%d atHole=%d)",
+                            column->maxZ - column->minZ, column->minZ, column->maxZ,
+                            column->solid ? 1 : 0, column->onLeg ? 1 : 0, column->atHole ? 1 : 0);
+                }
+                fprintf(stderr, "\n");
             }
             if (!fits && !thinBelowPlane) {
                 passes = false;
+                blocker = &component.second;
                 break;
             }
         }
@@ -793,6 +857,7 @@ AltiumSeatingResult AltiumStepSeating::computeSeat(const std::vector<AltiumStepP
             area = std::abs(area) / 2.0;
             if (area > 3.0 * largestHoleCavityArea) {
                 passes = false;
+                blocker = nullptr;  // 联合判据：没有单一触发碎片。
                 if (passabilityDebug) {
                     fprintf(stderr, "[slice] z=%.3f body sliver aggregate area=%.2f > %.1fx hole cavity "
                             "%.2f -> fail\n",
@@ -801,8 +866,80 @@ AltiumSeatingResult AltiumStepSeating::computeSeat(const std::vector<AltiumStepP
             }
         }
         if (!passes) {
+            // 触板的是某个水平特征（本体底缘、开关凸缘、屏蔽卡扣）时，下降先碰到
+            // 它最低的 кройка，而不是最先被扫到的那一层。向下找 1mm 以内（同一水平
+            // 面的厚度量级）、整块落在触发特征轮廓内并贴着其边界的非实心碎片——
+            // 那就是它的下缘：0430450400 的凸缘跨 −3.94…−3.43，−3.94 层只有它的
+            // 下缘弦（2.95mm 宽，装不进 Ø3.10 孔），坐面应是 −3.94＝155mil，而不是
+            // 凸缘主体所在的 −3.43＝135mil。更远处的碎片（EC11 安装爪尾端 −1.40、
+            // 215570-6 的 −5.98）是另一些特征，照旧由逐碎片/联合判据决定。
             result.valid = true;
             result.seat = slice.first;
+            if (blocker == nullptr) {
+                return result;
+            }
+            const std::vector<QPointF> blockerHull = convexHull(*blocker);
+            for (const auto& lower : slices) {
+                if (lower.first >= slice.first) {
+                    break;
+                }
+                if (slice.first - lower.first > 1.0) {
+                    continue;  // 超出同一水平面的厚度量级：不是它的下缘。
+                }
+                for (const auto& component : lower.second) {
+                    bool lowerFits = false;
+                    for (const AltiumSeatingHole& hole : holes) {
+                        if (outlineFitsHole(component.second, hole)) {
+                            lowerFits = true;
+                            break;
+                        }
+                    }
+                    if (lowerFits) {
+                        continue;  // 装得进孔的是可通行的脚/柱，不参与。
+                    }
+                    const std::vector<QPointF> lowerHull = convexHull(component.second);
+                    double lowerArea = 0.0;
+                    for (std::size_t i = 0; i < lowerHull.size(); ++i) {
+                        lowerArea += lowerHull[i].x() * lowerHull[(i + 1) % lowerHull.size()].y()
+                            - lowerHull[i].y() * lowerHull[(i + 1) % lowerHull.size()].x();
+                    }
+                    lowerArea = std::abs(lowerArea) / 2.0;
+                    const QPointF lowerCentroid = hullCentroid(lowerHull);
+                    double lowerRadius = 0.0;
+                    for (const QPointF& vertex : lowerHull) {
+                        lowerRadius = std::max(lowerRadius, distance(vertex, lowerCentroid));
+                    }
+                    if (lowerRadius > 0.0 && lowerArea >= 0.2 * M_PI * lowerRadius * lowerRadius) {
+                        continue;  // 实心截面：另一根柱/脚，不是本特征的下缘。
+                    }
+                    // 必须整块落在触发特征的轮廓内、且贴着它的边界——这才是该水平面
+                    // 的下缘弦；轮廓内部的稀疏碎片（EC11 壳体范围内的安装爪尾端、
+                    // 错位脚图案）照旧悬垂，不限制坐面。
+                    bool inside = true;
+                    bool onBoundary = false;
+                    for (const QPointF& vertex : lowerHull) {
+                        if (!pointInConvexPolygon(vertex, blockerHull)) {
+                            inside = false;
+                            break;
+                        }
+                    }
+                    if (!inside) {
+                        continue;
+                    }
+                    for (std::size_t i = 0; i < blockerHull.size(); ++i) {
+                        const QPointF& a = blockerHull[i];
+                        const QPointF& b = blockerHull[(i + 1) % blockerHull.size()];
+                        if (distanceToSegment(lowerCentroid, a, b) <= lowerRadius + 0.35) {
+                            onBoundary = true;
+                            break;
+                        }
+                    }
+                    if (!onBoundary) {
+                        continue;
+                    }
+                    result.seat = std::min(result.seat, lower.first);
+                }
+            }
             return result;
         }
     }
@@ -841,18 +978,17 @@ AltiumXYAlign alignLegsToHoles(const std::vector<Leg>& legs, const std::vector<A
     // 即必须轴心重合。XKB 式刀形脚宽 1.0mm 穿 Ø0.5 孔是过盈配合：轴心对齐才挤
     // 得进，偏 0.2mm 就压在板面上。没有这条时容差为负，任何平移都算不出覆盖，
     // 整块元件留在错位上。
-    const double centroidNoiseTolerance = 0.15;
     const auto legFitsHole = [&](const QPointF& leg, double inradius, const QPointF& delta,
                                  const AltiumSeatingHole& hole) {
         const double lateralSlack = qMax(0.0, hole.radius - inradius);
-        return holeAxisDistance(leg + delta, hole) <= lateralSlack + centroidNoiseTolerance + 1e-6;
+        return holeAxisDistance(leg + delta, hole) <= lateralSlack + legAxisNoiseTolerance + 1e-6;
     };
     // 脚真正穿过孔（不含过盈）：横向余量非负。用于 valid/告警——过盈的脚按轴心
     // 对齐算“落进孔”（这样错位才能被平移补偿），但它并没有真的穿过去，必须如实
     // 说出来（宽法兰压在 Ø 小孔上不能报“完美对齐”）。
     const auto legPassesHole = [&](const QPointF& leg, double inradius, const QPointF& delta,
                                    const AltiumSeatingHole& hole) {
-        return holeAxisDistance(leg + delta, hole) <= hole.radius - inradius + centroidNoiseTolerance + 1e-6;
+        return holeAxisDistance(leg + delta, hole) <= hole.radius - inradius + legAxisNoiseTolerance + 1e-6;
     };
     const auto matchLegs = [&](const QPointF& delta) {
         std::vector<int> holeOwner(holes.size(), -1);  // 孔 → 脚编号（独占）。
@@ -900,7 +1036,7 @@ AltiumXYAlign alignLegsToHoles(const std::vector<Leg>& legs, const std::vector<A
     // 平均残差 0.050（针在孔中心）——多一对偶然贴合不如少一对但全部对中。
     struct matchQuality {
         std::size_t pairs = 0;
-        std::size_t tight = 0;   // 残差 ≤ centroidNoiseTolerance 的对（轴心重合）。
+        std::size_t tight = 0;   // 残差 ≤ legAxisNoiseTolerance 的对（轴心重合）。
         double meanResidual = 0.0;       // 平均轴心残差（“落进孔”的物理量）。
         double meanCenterResidual = 0.0; // 平均到孔心的残差（authoring 对齐偏好）。
         double meanNormalizedCenter = 0.0; // 到孔心残差 ÷ 该脚横向余量+噪声 的均值。
@@ -925,8 +1061,8 @@ AltiumXYAlign alignLegsToHoles(const std::vector<Leg>& legs, const std::vector<A
             // 横向余量小的脚（过盈/宽刃）几乎没有滑移自由——它必须对中；余量大的
             // 脚可以停在槽内任何处。归一化残差把这个差别量出来。
             const double lateralSlack = qMax(0.0, holes[hole].radius - legs[static_cast<std::size_t>(owner)].inradius);
-            sumNormalized += center / (lateralSlack + centroidNoiseTolerance);
-            if (residual <= centroidNoiseTolerance + 1e-9) {
+            sumNormalized += center / (lateralSlack + legAxisNoiseTolerance);
+            if (residual <= legAxisNoiseTolerance + 1e-9) {
                 ++q.tight;
             }
         }
