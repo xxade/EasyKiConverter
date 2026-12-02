@@ -1125,6 +1125,31 @@ private slots:
         QVERIFY(qAbs(align.delta.y() - (-0.6)) < 1e-6);  // 只补垂直槽轴的分量
     }
 
+    void testComputeXYDelta_slotFreedomPrefersCenteredPlacement() {
+        // 脚已经在槽轴上（残差 0），沿槽滑 0.65mm 的平移同样满足“在轴上”。两者
+        // 覆盖相同、轴向残差相同时必须取**居中**的那个：模型按孔中心 authored，
+        // 沿轴滑移会把本体特征（安装柱、外壳）从各自的孔上拽偏（RJ-064 实测滑
+        // 0.65mm 后元件吊起 1.756mm——“槽的自由度”属于 seating，不属于放置）。
+        auto slot = [](double x, double y) {
+            AltiumSeatingHole h;
+            h.center = QPointF(x, y);
+            h.radius = 0.35;
+            h.shape = AltiumSeatingHole::Shape::Slot;
+            h.segmentHalfLength = 0.65;  // 竖直槽（rot=90）。
+            h.rotationDeg = 90.0;
+            return h;
+        };
+        std::vector<AltiumStepPoint> points;
+        appendLeg(points, -7.05, -2.63, 0.12, -4.0, -0.6);
+        appendLeg(points, 7.05, -2.63, 0.12, -4.0, -0.6);
+        appendLeg(points, 0.0, 0.0, 5.0, 0.0, 3.0, 32);
+        const auto holes = std::vector<AltiumSeatingHole>{slot(-7.05, -2.63), slot(7.05, -2.63)};
+        const auto align = AltiumStepSeating::computeXYDelta(points, holes);
+        QVERIFY(align.valid);
+        QVERIFY(qAbs(align.delta.x()) < 1e-6);
+        QVERIFY(qAbs(align.delta.y()) < 1e-6);  // 脚已在孔心：任何滑移都不取。
+    }
+
     void testComputeSeat_denseCloud() {
         // 性能与稳定性：3 孔 × 300 切片 × 120 顶点 ≈ 10.8 万点。
         std::vector<AltiumStepPoint> points;

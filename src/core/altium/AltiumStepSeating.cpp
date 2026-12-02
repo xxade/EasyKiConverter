@@ -901,26 +901,30 @@ AltiumXYAlign alignLegsToHoles(const std::vector<Leg>& legs, const std::vector<A
     struct matchQuality {
         std::size_t pairs = 0;
         std::size_t tight = 0;   // 残差 ≤ centroidNoiseTolerance 的对（轴心重合）。
-        double meanResidual = 0.0;
+        double meanResidual = 0.0;       // 平均轴心残差（“落进孔”的物理量）。
+        double meanCenterResidual = 0.0; // 平均到孔心的残差（authoring 对齐偏好）。
     };
     const auto quality = [&](const QPointF& delta) {
         matchQuality q;
         double sum = 0.0;
+        double sumCenter = 0.0;
         const std::vector<int> owners = matchLegs(delta);
         for (std::size_t hole = 0; hole < owners.size(); ++hole) {
             const int owner = owners[hole];
             if (owner == -1) {
                 continue;
             }
-            const double residual = holeAxisDistance(legs[static_cast<std::size_t>(owner)].centroid + delta,
-                                                     holes[hole]);
+            const QPointF placed = legs[static_cast<std::size_t>(owner)].centroid + delta;
+            const double residual = holeAxisDistance(placed, holes[hole]);
             ++q.pairs;
             sum += residual;
+            sumCenter += distance(placed, holes[hole].center);
             if (residual <= centroidNoiseTolerance + 1e-9) {
                 ++q.tight;
             }
         }
         q.meanResidual = q.pairs > 0 ? sum / static_cast<double>(q.pairs) : 0.0;
+        q.meanCenterResidual = q.pairs > 0 ? sumCenter / static_cast<double>(q.pairs) : 0.0;
         return q;
     };
 
@@ -946,6 +950,10 @@ AltiumXYAlign alignLegsToHoles(const std::vector<Leg>& legs, const std::vector<A
     addCandidate(QPointF(0.0, 0.0));
     for (const Leg& leg : legs) {
         for (const AltiumSeatingHole& hole : holes) {
+            // 两套候选：脚↔孔心（authoring 约定：模型按孔中心 authored）与脚↔孔轴
+            // 投影（槽孔沿轴的自由度）。中心候选保覆盖时优先（见比较器）——槽孔
+            // 元件的其余特征（安装柱、本体）与孔中心相称，沿轴滑移会把它们错位。
+            addCandidate(hole.center - leg.centroid);
             addCandidate(holeAxisProjection(leg.centroid, hole) - leg.centroid);
         }
     }
@@ -1000,6 +1008,13 @@ AltiumXYAlign alignLegsToHoles(const std::vector<Leg>& legs, const std::vector<A
                 wins = q.tight > best.tight;
             } else if (std::abs(q.meanResidual - best.meanResidual) > 1e-9) {
                 wins = q.meanResidual < best.meanResidual;
+            } else if (std::abs(q.meanCenterResidual - best.meanCenterResidual) > 1e-9) {
+                // 轴向残差相同（脚都贴在槽轴上，沿轴滑移不算错位）时取更接近孔心
+                // 的平移：模型按孔中心 authored，槽的轴向自由度只属于 seating，不
+                // 属于放置。RJ-064 实测：δ=−4.200 与 −4.850 轴向残差同为 0，
+                // |δ|-tie-break 选了滑向零的 −4.200，把本体特征（安装柱）从孔心
+                // 拽偏 0.65mm——元件吊起 1.756mm。中心化 −4.850 才是 authoring。
+                wins = q.meanCenterResidual < best.meanCenterResidual;
             } else {
                 wins = norm < bestNorm - 1e-9;
             }
@@ -1029,7 +1044,10 @@ AltiumXYAlign alignLegsToHoles(const std::vector<Leg>& legs, const std::vector<A
         best.pairs > base.pairs
         || (best.pairs == base.pairs && best.tight > base.tight)
         || (best.pairs == base.pairs && best.tight == base.tight
-            && best.meanResidual < base.meanResidual - 1e-9);
+            && best.meanResidual < base.meanResidual - 1e-9)
+        || (best.pairs == base.pairs && best.tight == base.tight
+            && std::abs(best.meanResidual - base.meanResidual) <= 1e-9
+            && best.meanCenterResidual < base.meanCenterResidual - 1e-9);
     if (!improvesVsBase) {
         delta = QPointF(0.0, 0.0);
     } else {
