@@ -1,0 +1,750 @@
+/**
+ * @file test_altium_step_seating.cpp
+ * @brief AltiumStepSeating（孔通行 seating 纯几何算法）的单元测试
+ * @details 覆盖：
+ * - STEP 顶点解析（含 outlier 过滤、畸形坐标）
+ * - 凸包（正常/共线/退化输入）
+ * - 孔形状包含判定（圆/槽/方，含旋转）
+ * - outline 通过孔（刚体凸包 containment：偏移孔轴的 outline 不通过，含旋转槽孔）
+ * - computeXYDelta：XY 自动对位（板面之下实心脚柱独立识别、候选平移 {孔−脚}∪
+ *   {最近孔向量中位数}∪{0} 全搜索 + 二分匹配（脚轴落孔轴容差=孔半径−脚内切
+ *   半径+0.15）：所有脚进孔且所有孔有脚 valid；已对齐 δ=0 不动；对称图案分轴
+ *   错位经中位数候选对齐；扁平引脚矩形/网格噪声算脚；绕孔轴缘弧/漂移弦不成
+ *   覆盖；覆盖不足半数/间距不匹配不动 + warning 逐脚逐孔；超 8mm 部分覆盖不动，
+ *   全部脚进孔的平移不受上限约束（EC11 式 9.7mm authoring 错位照常对齐））
+ * - computeSeat：下降首触坐面（凸缘、弯脚肩触板、球头尖端触板、本体底面、
+ *   多孔独立通道、槽/方孔凸缘、板面下偏轴细脚/稀疏弦碎片忽略（居中本可穿孔
+ *   的悬垂细片不阻塞下降）、板面下宽凸缘触板、板面上细碎片触板、孔内尖环
+ *   通过、稠密宽环整体不通过、空输入、切片量化、XY 无关性：模型与孔同步平移
+ *   不改变坐面；脚图案与孔图案错开时板面下细脚忽略、坐面落本体底面；脚宽于
+ *   钻孔（无间隙）时触板坐面在脚尖）
+ */
+
+#include "core/altium/AltiumStepSeating.h"
+
+#include <QByteArray>
+#include <QTest>
+
+#include <cmath>
+
+using namespace EasyKiConverter;
+
+namespace {
+
+/**
+ * @brief 构造一个圆孔。
+ */
+AltiumSeatingHole circleHole(double x, double y, double radius) {
+    AltiumSeatingHole hole;
+    hole.center = QPointF(x, y);
+    hole.radius = radius;
+    hole.shape = AltiumSeatingHole::Shape::Circle;
+    return hole;
+}
+
+/**
+ * @brief 构造一个槽孔（总长 = 线段长 + 2×半径）。
+ */
+AltiumSeatingHole slotHole(double x, double y, double radius, double segmentHalfLength, double rotationDeg) {
+    AltiumSeatingHole hole;
+    hole.center = QPointF(x, y);
+    hole.radius = radius;
+    hole.shape = AltiumSeatingHole::Shape::Slot;
+    hole.segmentHalfLength = segmentHalfLength;
+    hole.rotationDeg = rotationDeg;
+    return hole;
+}
+
+/**
+ * @brief 构造一个方孔（边长 = 2×radius）。
+ */
+AltiumSeatingHole squareHole(double x, double y, double halfSide, double rotationDeg) {
+    AltiumSeatingHole hole;
+    hole.center = QPointF(x, y);
+    hole.radius = halfSide;
+    hole.shape = AltiumSeatingHole::Shape::Square;
+    hole.rotationDeg = rotationDeg;
+    return hole;
+}
+
+/**
+ * @brief 生成一根竖直脚的切片点：在 z∈[zFrom,zTo] 每 step 一层，
+ *        圆周上 samplesPerRing 个半径 r 的点。
+ */
+void appendLeg(std::vector<AltiumStepPoint>& points, double cx, double cy, double r, double zFrom, double zTo,
+               int samplesPerRing = 8) {
+    for (double z = zFrom; z <= zTo + 1e-9; z += 0.1) {
+        for (int i = 0; i < samplesPerRing; ++i) {
+            const double angle = 2.0 * M_PI * i / samplesPerRing;
+            points.push_back({cx + r * std::cos(angle), cy + r * std::sin(angle), z});
+        }
+    }
+}
+
+}  // namespace
+
+class TestAltiumStepSeating : public QObject {
+    Q_OBJECT
+
+private slots:
+
+    void testParseStepVertices_basic() {
+        QByteArray step = "#1 = CARTESIAN_POINT('', (1.0, 2.0, 3.0));\n"
+                          "#2 = CARTESIAN_POINT('', (-4.5, 0.25, 12.75));\n"
+                          "#3 = VERTEX_POINT('', #1);\n"
+                          "#4 = VERTEX_POINT('', #2);\n";
+        const auto vertices = AltiumStepSeating::parseStepVertices(step);
+        QCOMPARE(vertices.size(), 2u);
+        QCOMPARE(vertices[0].x, 1.0);
+        QCOMPARE(vertices[0].y, 2.0);
+        QCOMPARE(vertices[0].z, 3.0);
+        QCOMPARE(vertices[1].x, -4.5);
+        QCOMPARE(vertices[1].z, 12.75);
+    }
+
+    void testParseStepVertices_outlierAndMalformed() {
+        QByteArray step = "#1 = CARTESIAN_POINT('', (1e6, 0, 0));\n"
+                          "#2 = CARTESIAN_POINT('', (0, 150.5, 0));\n"
+                          "#3 = CARTESIAN_POINT('', (foo, bar, baz));\n"
+                          "#4 = CARTESIAN_POINT('', (2.0, 3.0));\n"
+                          "#5 = VERTEX_POINT('', #1);\n"
+                          "#6 = VERTEX_POINT('', #2);\n"
+                          "#7 = VERTEX_POINT('', #3);\n"
+                          "#8 = VERTEX_POINT('', #4);\n"
+                          "#9 = VERTEX_POINT('', #99);\n";
+        const auto vertices = AltiumStepSeating::parseStepVertices(step);
+        // 占位超远点、超 outlier 点、畸形坐标、缺分量、未解析引用全部被忽略。
+        QCOMPARE(vertices.size(), 0u);
+    }
+
+    void testConvexHull_squareWithInterior() {
+        std::vector<QPointF> points = {{0, 0}, {10, 0}, {10, 10}, {0, 10}, {5, 5}, {3, 4}, {9, 1}};
+        const auto hull = AltiumStepSeating::convexHull(points);
+        QCOMPARE(hull.size(), 4u);
+        // 逆时针顺序校验：连续边叉积同号。
+        for (std::size_t i = 0; i < hull.size(); ++i) {
+            const QPointF& a = hull[i];
+            const QPointF& b = hull[(i + 1) % hull.size()];
+            const QPointF& c = hull[(i + 2) % hull.size()];
+            QVERIFY((b.x() - a.x()) * (c.y() - a.y()) - (b.y() - a.y()) * (c.x() - a.x()) >= 0.0);
+        }
+        // 四个角都在凸包上。
+        int corners = 0;
+        for (const QPointF& p : hull) {
+            if ((p.x() == 0 || p.x() == 10) && (p.y() == 0 || p.y() == 10)) {
+                ++corners;
+            }
+        }
+        QCOMPARE(corners, 4);
+    }
+
+    void testConvexHull_degenerate() {
+        QVERIFY(AltiumStepSeating::convexHull({{1, 1}}).size() == 1);
+        QVERIFY(AltiumStepSeating::convexHull({{1, 1}, {2, 2}}).size() == 2);
+        // 共线三点 → 凸包退化为两端点。
+        const auto hull = AltiumStepSeating::convexHull({{0, 0}, {1, 1}, {2, 2}});
+        QCOMPARE(hull.size(), 2u);
+        QVERIFY(AltiumStepSeating::convexHull({}).empty());
+    }
+
+    void testPointInHole_circle() {
+        // 判定按孔半径精确进行（无间隙）：边界外断言取 r 之外。
+        const auto hole = circleHole(0, 0, 0.5);
+        QVERIFY(AltiumStepSeating::pointInHole(QPointF(0.5, 0), hole));
+        QVERIFY(AltiumStepSeating::pointInHole(QPointF(0.35, 0.35), hole));
+        QVERIFY(!AltiumStepSeating::pointInHole(QPointF(0.62, 0), hole));
+        QVERIFY(!AltiumStepSeating::pointInHole(QPointF(-0.7, 0.2), hole));
+    }
+
+    void testPointInHole_slot() {
+        // 水平槽：线段半长 1.0，半径 0.5 → 总长 3.0；判定按孔半径精确。
+        const auto hole = slotHole(0, 0, 0.5, 1.0, 0.0);
+        QVERIFY(AltiumStepSeating::pointInHole(QPointF(1.4, 0.3), hole));  // 端帽圆弧内
+        QVERIFY(AltiumStepSeating::pointInHole(QPointF(1.35, 0.35), hole));  // 端帽 45° 边缘（0.495 ≤ r）
+        QVERIFY(!AltiumStepSeating::pointInHole(QPointF(1.62, 0.5), hole));  // 端帽外角（0.80 > r）
+        QVERIFY(AltiumStepSeating::pointInHole(QPointF(0.0, 0.5), hole));
+        QVERIFY(!AltiumStepSeating::pointInHole(QPointF(0.0, 0.62), hole));
+        QVERIFY(!AltiumStepSeating::pointInHole(QPointF(1.72, 0.0), hole));
+    }
+
+    void testPointInHole_slotRotated() {
+        // 45° 槽：轴沿 (cos45, sin45)。
+        const auto hole = slotHole(0, 0, 0.5, 1.0, 45.0);
+        QVERIFY(AltiumStepSeating::pointInHole(QPointF(1.0, 1.0), hole));
+        QVERIFY(!AltiumStepSeating::pointInHole(QPointF(1.0, -1.0), hole));
+    }
+
+    void testPointInHole_square() {
+        const auto hole = squareHole(0, 0, 0.5, 0.0);
+        QVERIFY(AltiumStepSeating::pointInHole(QPointF(0.5, 0.5), hole));
+        QVERIFY(!AltiumStepSeating::pointInHole(QPointF(0.62, 0.4), hole));
+        // 旋转 90° 的方孔行为等同（方形对称）。
+        const auto rotated = squareHole(0, 0, 0.5, 90.0);
+        QVERIFY(AltiumStepSeating::pointInHole(QPointF(0.4, 0.5), rotated));
+        // 45° 旋转方孔：对角方向容差更大，轴方向更小。
+        const auto diamond = squareHole(0, 0, 0.5, 45.0);
+        QVERIFY(AltiumStepSeating::pointInHole(QPointF(0.35, 0.35), diamond));
+        QVERIFY(!AltiumStepSeating::pointInHole(QPointF(0.5, 0.5), diamond));
+    }
+
+    void testOutlineFitsHole() {
+        // 小方块在圆孔内。
+        const auto circle = circleHole(0, 0, 1.0);
+        QVERIFY(AltiumStepSeating::outlineFitsHole({{0.4, 0.4}, {-0.4, 0.4}, {-0.4, -0.4}, {0.4, -0.4}}, circle));
+        // 宽方块不在圆孔内（凸包顶点超出：0.9√2 > 1.0）。
+        QVERIFY(!AltiumStepSeating::outlineFitsHole({{0.9, 0.9}, {-0.9, 0.9}, {-0.9, -0.9}, {0.9, -0.9}}, circle));
+        // 远处点进入凸包 → 判定不通过（凸包决定，内部点不影响小 outline）。
+        QVERIFY(!AltiumStepSeating::outlineFitsHole({{0.4, 0.4}, {-0.4, 0.4}, {-0.4, -0.4}, {0.4, -0.4}, {5, 0}}, circle));
+        // 刚体判定：偏离孔轴的 outline 不通过（不重定位——不在孔轴上的轮廓
+        // 即使装得进孔形状也不算通行）。
+        QVERIFY(!AltiumStepSeating::outlineFitsHole({{5.4, 0.4}, {4.6, 0.4}, {4.6, -0.4}, {5.4, -0.4}}, circle));
+        // 空 outline 不通过；零半径孔不通过。
+        QVERIFY(!AltiumStepSeating::outlineFitsHole({}, circle));
+        QVERIFY(!AltiumStepSeating::outlineFitsHole({{0, 0}}, circleHole(0, 0, 0)));
+    }
+
+    void testOutlineFitsHole_slotNoRotationSearch() {
+        // 水平细长 outline：在水平槽内通过，在竖直槽内不通过（不搜索旋转）。
+        const std::vector<QPointF> horizontal = {{1.2, 0.2}, {-1.2, 0.2}, {-1.2, -0.2}, {1.2, -0.2}};
+        QVERIFY(AltiumStepSeating::outlineFitsHole(horizontal, slotHole(0, 0, 0.5, 1.0, 0.0)));
+        QVERIFY(!AltiumStepSeating::outlineFitsHole(horizontal, slotHole(0, 0, 0.5, 1.0, 90.0)));
+        // 同样 outline 在半径 0.5 圆孔中不通过（长度超出）。
+        QVERIFY(!AltiumStepSeating::outlineFitsHole(horizontal, circleHole(0, 0, 0.5)));
+        // 段不够长则不通过（端帽判定）。
+        QVERIFY(!AltiumStepSeating::outlineFitsHole(horizontal, slotHole(0, 0, 0.5, 0.5, 0.0)));
+        // 偏心细长 outline：刚体判定不通过（不在槽轴上）。
+        const std::vector<QPointF> offsetBar = {{7.2, 0.2}, {4.8, 0.2}, {4.8, -0.2}, {7.2, -0.2}};
+        QVERIFY(!AltiumStepSeating::outlineFitsHole(offsetBar, slotHole(0, 0, 0.5, 1.0, 0.0)));
+    }
+
+    void testComputeSeat_dipShoulder() {
+        // DIP 模型：两个孔（±2.54, 0）半径 0.5；竖直脚 r=0.2 从 z=-4 到 z=-0.6；
+        // 凸缘 r=0.8 在 z=-0.73..-0.5；本体 z=0..3（宽 6）。
+        std::vector<AltiumStepPoint> points;
+        for (double cx : {-2.54, 2.54}) {
+            appendLeg(points, cx, 0.0, 0.2, -4.0, -0.6);
+            appendLeg(points, cx, 0.0, 0.8, -0.73, -0.5);
+        }
+        appendLeg(points, 0.0, 0.0, 5.0, 0.0, 3.0);  // 本体切片（大圆轮廓）
+        const auto holes = std::vector<AltiumSeatingHole>{circleHole(-2.54, 0.0, 0.5), circleHole(2.54, 0.0, 0.5)};
+        const auto result = AltiumStepSeating::computeSeat(points, holes);
+        QVERIFY(result.valid);
+        QVERIFY(qAbs(result.seat - (-0.73)) < 1e-6);
+    }
+
+    void testComputeSeat_straightLegFallbackToBodyBottom() {
+        // 直脚全部穿孔（刚体判定：脚凸包落在孔空腔内）：最低不可通过切片即
+        // 本体底面 z=0（稠密底缘环凸包超出孔）→ 坐面贴板。
+        std::vector<AltiumStepPoint> points;
+        appendLeg(points, -2.54, 0.0, 0.2, -4.0, -0.6);
+        appendLeg(points, 2.54, 0.0, 0.2, -4.0, -0.6);
+        appendLeg(points, 0.0, 0.0, 5.0, 0.0, 3.0, 32);
+        const auto holes = std::vector<AltiumSeatingHole>{circleHole(-2.54, 0.0, 0.5), circleHole(2.54, 0.0, 0.5)};
+        const auto result = AltiumStepSeating::computeSeat(points, holes);
+        QVERIFY(result.valid);
+        QVERIFY(qAbs(result.seat - 0.0) < 1e-6);
+    }
+
+    void testComputeSeat_bentLegShoulderContactsPlate() {
+        // 弯脚：孔旁的弯曲段（不通过孔）是真实触板接触——坐面在其平面 z=-1.9，
+        // 元件坐在弯脚肩上；孔轴上的直段穿孔不受影响。
+        std::vector<AltiumStepPoint> points;
+        appendLeg(points, 0.0, 0.0, 0.2, -4.0, -2.0);        // 孔轴上的直段（通过）
+        appendLeg(points, 1.5, 0.0, 0.9, -1.9, -1.0);        // 弯曲段（不通过 → 触板）
+        appendLeg(points, 0.0, 0.0, 5.0, 0.0, 3.0);          // 本体（更高）
+        const auto holes = std::vector<AltiumSeatingHole>{circleHole(0.0, 0.0, 0.5)};
+        const auto result = AltiumStepSeating::computeSeat(points, holes);
+        QVERIFY(result.valid);
+        QVERIFY(qAbs(result.seat - (-1.9)) < 1e-6);
+    }
+
+    void testComputeSeat_ballTipRestsOnPlate() {
+        // 球头脚：尖端切片不通过孔 → 尖端本身最先触板，坐面=尖端平面 z=-4.0。
+        std::vector<AltiumStepPoint> points;
+        appendLeg(points, 0.0, 0.0, 0.7, -4.0, -3.6);        // 球头尖端（不通过）
+        appendLeg(points, 0.0, 0.0, 0.2, -3.5, -0.5);        // 细脚杆（通过）
+        appendLeg(points, 0.0, 0.0, 5.0, 0.0, 3.0);          // 本体
+        const auto holes = std::vector<AltiumSeatingHole>{circleHole(0.0, 0.0, 0.5)};
+        const auto result = AltiumStepSeating::computeSeat(points, holes);
+        QVERIFY(result.valid);
+        QVERIFY(qAbs(result.seat - (-4.0)) < 1e-6);
+    }
+
+    void testComputeSeat_firstContactLowestBlockedSlice() {
+        // 两个孔：孔 A 凸缘 -1.5，孔 B 球头尖端 -4.0 → 下降中最深的阻塞切片
+        // （球头）最先触板，坐面取 -4.0，元件坐在球头上。
+        std::vector<AltiumStepPoint> points;
+        appendLeg(points, -2.0, 0.0, 0.2, -4.0, -1.8);
+        appendLeg(points, -2.0, 0.0, 0.8, -1.5, -1.2);       // 凸缘
+        appendLeg(points, 2.0, 0.0, 0.7, -4.0, -3.5);        // 球头脚（更低 → 先触板）
+        appendLeg(points, 2.0, 0.0, 0.2, -3.4, -0.5);
+        appendLeg(points, 0.0, 0.0, 5.0, 0.0, 3.0);
+        const auto holes = std::vector<AltiumSeatingHole>{circleHole(-2.0, 0.0, 0.5), circleHole(2.0, 0.0, 0.5)};
+        const auto result = AltiumStepSeating::computeSeat(points, holes);
+        QVERIFY(result.valid);
+        QVERIFY(qAbs(result.seat - (-4.0)) < 1e-6);
+    }
+
+    void testComputeSeat_deepestBlockingWins() {
+        // 两层凸缘：最先触板的是最深的（更低）阻塞切片 → 坐面 -2.0。
+        std::vector<AltiumStepPoint> points;
+        appendLeg(points, 0.0, 0.0, 0.2, -4.0, -2.5);
+        appendLeg(points, 0.0, 0.0, 0.8, -2.0, -1.7);
+        appendLeg(points, 0.0, 0.0, 0.8, -1.2, -0.9);
+        appendLeg(points, 0.0, 0.0, 5.0, 0.0, 3.0);
+        const auto holes = std::vector<AltiumSeatingHole>{circleHole(0.0, 0.0, 0.5)};
+        const auto result = AltiumStepSeating::computeSeat(points, holes);
+        QVERIFY(result.valid);
+        QVERIFY(qAbs(result.seat - (-2.0)) < 1e-6);
+    }
+
+    void testComputeSeat_xyIndependence() {
+        // 模型整体 XY 平移不改变坐面：与 dipShoulder 相同的几何加 (13.7,7.2)
+        // 偏移（孔同步平移）→ 坐面仍是凸缘平面 z=-0.73。
+        std::vector<AltiumStepPoint> points;
+        for (double cx : {-2.54, 2.54}) {
+            appendLeg(points, cx + 13.7, 7.2, 0.2, -4.0, -0.6);
+            appendLeg(points, cx + 13.7, 7.2, 0.8, -0.73, -0.5);
+        }
+        appendLeg(points, 13.7, 7.2, 5.0, 0.0, 3.0);
+        const auto holes = std::vector<AltiumSeatingHole>{circleHole(-2.54 + 13.7, 7.2, 0.5),
+                                                          circleHole(2.54 + 13.7, 7.2, 0.5)};
+        const auto result = AltiumStepSeating::computeSeat(points, holes);
+        QVERIFY(result.valid);
+        QVERIFY(qAbs(result.seat - (-0.73)) < 1e-6);
+    }
+
+    void testComputeSeat_legOffsetFromHoleAxis() {
+        // 脚整体偏离孔轴（源数据 XY 错位）：细脚凸包居中能装进孔空腔（脚图案
+        // 与孔图案对齐即可穿孔）且位于板面之下——悬垂细片不触板面、不阻塞
+        // 下降；坐面落本体底面 z=0。
+        std::vector<AltiumStepPoint> points;
+        appendLeg(points, 3.0, 4.0, 0.2, -4.0, -0.6);        // 偏离孔轴的细脚（板面下，忽略）
+        appendLeg(points, 3.0, 4.0, 5.0, 0.0, 3.0, 32);      // 本体底面 z=0（不通过）
+        const auto holes = std::vector<AltiumSeatingHole>{circleHole(0.0, 0.0, 0.5)};
+        const auto result = AltiumStepSeating::computeSeat(points, holes);
+        QVERIFY(result.valid);
+        QVERIFY(qAbs(result.seat - 0.0) < 1e-6);
+    }
+
+    void testComputeSeat_wideFlangeBelowPlaneBlocks() {
+        // 脚 extension 凸缘（宽于孔、不在孔轴上）位于板面之下仍触板——宽轮廓
+        // 不是悬垂细片：坐面在其平面 z=-1.5（RK09 坐在脚 extension 凸缘上）。
+        std::vector<AltiumStepPoint> points;
+        appendLeg(points, 0.1, 0.0, 0.2, -4.0, -0.6);        // 细脚杆（通过）
+        appendLeg(points, 3.0, 4.0, 0.9, -1.5, -1.5, 16);    // 偏轴宽凸缘 → 触板
+        appendLeg(points, 3.0, 4.0, 5.0, 0.0, 3.0, 32);      // 本体
+        const auto holes = std::vector<AltiumSeatingHole>{circleHole(0.0, 0.0, 0.5)};
+        const auto result = AltiumStepSeating::computeSeat(points, holes);
+        QVERIFY(result.valid);
+        QVERIFY(qAbs(result.seat - (-1.5)) < 1e-6);
+    }
+
+    void testComputeSeat_thinFragmentAbovePlaneBlocks() {
+        // 偏轴细碎片位于板面之上（Z≥0，本体侧）仍触板——忽略只适用于板面之下
+        // 的悬垂细片；坐面在其平面 z=0.5。
+        std::vector<AltiumStepPoint> points;
+        appendLeg(points, 0.1, 0.0, 0.2, -4.0, -0.6);        // 细脚杆（通过）
+        points.push_back({3.0, 4.0, 0.5});                   // 偏轴细点（板面之上）→ 触板
+        appendLeg(points, 0.0, 0.0, 5.0, 1.0, 3.0, 32);      // 本体底面 z=1
+        const auto holes = std::vector<AltiumSeatingHole>{circleHole(0.0, 0.0, 0.5)};
+        const auto result = AltiumStepSeating::computeSeat(points, holes);
+        QVERIFY(result.valid);
+        QVERIFY(qAbs(result.seat - 0.5) < 1e-6);
+    }
+
+    void testComputeSeat_holePatternMismatch() {
+        // 孔位图案与脚位错开：错位的细脚（凸包居中能装进孔空腔、板面之下）
+        // 忽略——脚图案/孔图案错位不抬升元件，坐面落本体底面 z=0。
+        std::vector<AltiumStepPoint> points;
+        appendLeg(points, -2.54, 0.0, 0.2, -4.0, -0.6);      // 错开孔位（板面下细脚，忽略）
+        appendLeg(points, 2.54, 0.0, 0.2, -4.0, -0.6);       // 对齐孔 0 → 通过
+        appendLeg(points, 0.0, 0.0, 5.0, 0.0, 3.0, 32);
+        const auto holes = std::vector<AltiumSeatingHole>{circleHole(-5.08, 0.0, 0.5), circleHole(0.0, 0.0, 0.5)};
+        const auto result = AltiumStepSeating::computeSeat(points, holes);
+        QVERIFY(result.valid);
+        QVERIFY(qAbs(result.seat - 0.0) < 1e-6);
+    }
+
+    void testComputeSeat_legWiderThanHoleSeatsAtTip() {
+        // 引脚直径大于钻孔（判定按孔半径精确、无间隙）：脚凸包超出孔空腔 →
+        // 脚尖端触板，坐面 z=-4，元件不被陷入板面。
+        std::vector<AltiumStepPoint> points;
+        appendLeg(points, -2.54, 0.0, 0.55, -4.0, -0.6);
+        appendLeg(points, 2.54, 0.0, 0.55, -4.0, -0.6);
+        appendLeg(points, 0.0, 0.0, 5.0, 0.0, 3.0, 32);
+        const auto holes = std::vector<AltiumSeatingHole>{circleHole(-2.54, 0.0, 0.5), circleHole(2.54, 0.0, 0.5)};
+        const auto result = AltiumStepSeating::computeSeat(points, holes);
+        QVERIFY(result.valid);
+        QVERIFY(qAbs(result.seat - (-4.0)) < 1e-6);
+    }
+
+    void testComputeSeat_spacingMismatchIgnoresThinLegs() {
+        // 脚间距与孔间距不一致：板面之下的细脚凸包居中能装进孔空腔（错距只是
+        // 图案错位的表象）——不阻塞下降；坐面落本体底面 z=0（稠密环凸包超出孔）。
+        std::vector<AltiumStepPoint> points;
+        appendLeg(points, -2.54, 0.0, 0.2, -4.0, -0.6);      // 偏轴细脚（忽略）
+        appendLeg(points, 2.54, 0.0, 0.2, -4.0, -0.6);       // 对齐孔 2.54 → 通过
+        appendLeg(points, 0.0, 0.0, 5.0, 0.0, 3.0, 32);
+        const auto holes = std::vector<AltiumSeatingHole>{circleHole(-5.08, 0.0, 0.5), circleHole(2.54, 0.0, 0.5)};
+        const auto result = AltiumStepSeating::computeSeat(points, holes);
+        QVERIFY(result.valid);
+        QVERIFY(qAbs(result.seat - 0.0) < 1e-6);
+    }
+
+    void testComputeXYDelta_offsetLegsAlignToHoles() {
+        // 脚完全偏出孔（库 authoring 错位）：候选位移把脚质心对齐孔中心，使所有
+        // 脚刚体落进最近孔空腔——delta = 孔 − 脚质心（两根脚共用同一错位）。
+        std::vector<AltiumStepPoint> points;
+        appendLeg(points, -2.54, 1.0, 0.2, -4.0, -0.6);
+        appendLeg(points, 2.54, 1.0, 0.2, -4.0, -0.6);
+        appendLeg(points, 0.0, 0.0, 5.0, 0.0, 3.0, 32);
+        const auto holes = std::vector<AltiumSeatingHole>{circleHole(-2.54, 0.0, 0.5), circleHole(2.54, 0.0, 0.5)};
+        const auto align = AltiumStepSeating::computeXYDelta(points, holes);
+        QVERIFY(align.valid);
+        QVERIFY(qAbs(align.delta.x() - 0.0) < 1e-6);
+        QVERIFY(qAbs(align.delta.y() - (-1.0)) < 1e-6);
+    }
+
+    void testComputeXYDelta_legsAlreadyInHolesNoMove() {
+        // 脚已在孔空腔内（均匀库/恰偏轴但部分在孔内）：delta=0，不动已验证对位。
+        std::vector<AltiumStepPoint> points;
+        appendLeg(points, -2.54, 0.0, 0.2, -4.0, -0.6);
+        appendLeg(points, 2.54, 0.05, 0.2, -4.0, -0.6);  // 部分在孔内（min dist 0.4 ≤ 0.5）
+        appendLeg(points, 0.0, 0.0, 5.0, 0.0, 3.0, 32);
+        const auto holes = std::vector<AltiumSeatingHole>{circleHole(-2.54, 0.0, 0.5), circleHole(2.54, 0.0, 0.5)};
+        const auto align = AltiumStepSeating::computeXYDelta(points, holes);
+        QVERIFY(align.valid);
+        QVERIFY(qAbs(align.delta.x()) < 1e-6);
+        QVERIFY(qAbs(align.delta.y()) < 1e-6);
+    }
+
+    void testComputeXYDelta_symmetricLegsNoShift() {
+        // 对称脚图案（两脚偏轴方向相反，都进不了孔）：不存在同时把两脚落进孔的
+        // 平移（要求至少覆盖 2 脚才移动）——不动放置，warning 逐脚逐孔说明。
+        std::vector<AltiumStepPoint> points;
+        appendLeg(points, -2.54, 0.6, 0.2, -4.0, -0.6);
+        appendLeg(points, 2.54, -0.6, 0.2, -4.0, -0.6);
+        appendLeg(points, 0.0, 0.0, 5.0, 0.0, 3.0, 32);
+        const auto holes = std::vector<AltiumSeatingHole>{circleHole(-2.54, 0.0, 0.5), circleHole(2.54, 0.0, 0.5)};
+        const auto align = AltiumStepSeating::computeXYDelta(points, holes);
+        QVERIFY(!align.valid);
+        QVERIFY(qAbs(align.delta.x()) < 1e-6);
+        QVERIFY(qAbs(align.delta.y()) < 1e-6);
+        QVERIFY(align.legsTotal == 2);
+        QVERIFY(align.legsPlaced == 0);
+        QVERIFY(!align.warning.isEmpty());
+    }
+
+    void testComputeXYDelta_pitchMismatchBestFit() {
+        // 脚间距 5.08 ≠ 孔间距 2.54：任何平移最多把一脚落进孔（另一脚必偏出
+        // 2.54mm）——无完全对齐方案；单脚覆盖不足以移动多脚元件，不动+warning。
+        std::vector<AltiumStepPoint> points;
+        appendLeg(points, -2.54, 0.0, 0.2, -4.0, -0.6);
+        appendLeg(points, 2.54, 0.0, 0.2, -4.0, -0.6);
+        appendLeg(points, 0.0, 0.0, 5.0, 0.0, 3.0, 32);
+        const auto holes = std::vector<AltiumSeatingHole>{circleHole(-1.27, 0.0, 0.3), circleHole(1.27, 0.0, 0.3)};
+        const auto align = AltiumStepSeating::computeXYDelta(points, holes);
+        QVERIFY(!align.valid);
+        QVERIFY(qAbs(align.delta.x()) < 1e-6);
+        QVERIFY(qAbs(align.delta.y()) < 1e-6);
+        QVERIFY(align.legsTotal == 2);
+        QVERIFY(!align.warning.isEmpty());
+    }
+
+    void testComputeXYDelta_symmetricPatternAxisOffsetMedianCandidate() {
+        // PJ-313 式错位：脚 x 统一偏 −0.35（孔 x 图案不对称）、y 绕中心对称偏
+        // ±0.27——{孔 − 脚} 候选里没有只对齐 x 分轴的平移；最近孔向量的分量
+        // 中位数给出 (−0.35, 0)，把全部脚落进孔（y 偏 0.27 在孔半径−脚内切半径
+        // +抖动容差之内）。
+        std::vector<AltiumStepPoint> points;
+        for (const double legX : {2.75, -3.95, -0.75}) {
+            for (const double legY : {2.88, -2.88}) {
+                appendLeg(points, legX, legY, 0.2, -4.0, -0.6);
+            }
+        }
+        appendLeg(points, 0.0, 0.0, 5.0, 0.0, 3.0, 32);
+        const auto holes = std::vector<AltiumSeatingHole>{
+            circleHole(2.40, 3.15, 0.4), circleHole(2.40, -3.15, 0.4),
+            circleHole(-4.30, 3.15, 0.4), circleHole(-4.30, -3.15, 0.4),
+            circleHole(-1.10, 3.15, 0.4), circleHole(-1.10, -3.15, 0.4)};
+        const auto align = AltiumStepSeating::computeXYDelta(points, holes);
+        QVERIFY(align.valid);
+        QVERIFY(qAbs(align.delta.x() - (-0.35)) < 1e-6);
+        QVERIFY(qAbs(align.delta.y()) < 1e-6);
+        QVERIFY(align.legsPlaced == 6);
+        QVERIFY(align.holesFilled == 6);
+    }
+
+    void testComputeXYDelta_thinWallsNotLegs() {
+        // 板面之下只有薄壁条（壳体壁：切片退化为线）——凸包面积 ≈0，实心截面
+        // 判定不通过——无脚碎片，invalid，不调整。
+        std::vector<AltiumStepPoint> points;
+        for (double z = -3.0; z <= -0.5 + 1e-9; z += 0.5) {
+            points.push_back({-0.6, 0.0, z});
+            points.push_back({0.6, 0.0, z});
+        }
+        const auto holes = std::vector<AltiumSeatingHole>{circleHole(0.0, 1.0, 0.9)};
+        const auto align = AltiumStepSeating::computeXYDelta(points, holes);
+        QVERIFY(!align.valid);
+        QVERIFY(!align.warning.isEmpty());
+    }
+
+    void testComputeXYDelta_driftingChordsNotLegs() {
+        // 沿切片漂移的实心碎片（flange/耳片边缘逐层移动，绕孔轴质心漂移 > 0.45mm
+        // ——不算脚柱）：无孔位脚组，invalid + warning，不调整。
+        std::vector<AltiumStepPoint> points;
+        for (int i = 0; i < 5; ++i) {
+            appendLeg(points, 0.6 * i, 0.0, 0.2, -1.0 - 0.1 * i, -1.0 - 0.1 * i);
+        }
+        appendLeg(points, 0.0, 0.0, 5.0, 0.0, 3.0, 32);
+        const auto holes = std::vector<AltiumSeatingHole>{circleHole(0.0, 0.0, 0.5)};
+        const auto align = AltiumStepSeating::computeXYDelta(points, holes);
+        QVERIFY(!align.valid);
+        QVERIFY(!align.warning.isEmpty());
+    }
+
+    void testComputeXYDelta_fullLegsBeyondCapMoves() {
+        // EC11 式 authoring 错位：3 根脚整体偏离孔图案 9.85mm（>8mm 上限）——
+        // 全部脚落进孔是确凿图案重合，平移照常应用；2 个无脚孔如实告警。
+        std::vector<AltiumStepPoint> points;
+        for (const double legX : {-11.54, -9.00, -6.46}) {
+            appendLeg(points, legX, -4.0, 0.2, -4.0, -0.6);
+        }
+        appendLeg(points, 0.0, 0.0, 5.0, 0.0, 3.0, 32);
+        const auto holes = std::vector<AltiumSeatingHole>{circleHole(-2.54, 0.0, 0.5), circleHole(0.0, 0.0, 0.5),
+                                                          circleHole(2.54, 0.0, 0.5), circleHole(10.0, 10.0, 0.5),
+                                                          circleHole(12.0, 10.0, 0.5)};
+        const auto align = AltiumStepSeating::computeXYDelta(points, holes);
+        QVERIFY(!align.valid);  // 2 个孔无脚——如实告警。
+        QVERIFY(qAbs(align.delta.x() - 9.0) < 1e-6);
+        QVERIFY(qAbs(align.delta.y() - 4.0) < 1e-6);
+        QVERIFY(align.legsTotal == 3);
+        QVERIFY(align.legsPlaced == 3);
+        QVERIFY(align.holesFilled == 3);
+        QVERIFY(!align.warning.isEmpty());
+    }
+
+    void testComputeXYDelta_partialBeyondCapStays() {
+        // 超 8mm 的部分覆盖：脚间距 ≠ 孔间距，最佳平移只落进 1 脚且 |δ|>8mm——
+        // 视为数据异常/巧合，不动+warning。
+        std::vector<AltiumStepPoint> points;
+        appendLeg(points, -9.5, 0.0, 0.2, -4.0, -0.6);
+        appendLeg(points, -9.5, 8.0, 0.2, -4.0, -0.6);
+        appendLeg(points, 0.0, 0.0, 5.0, 0.0, 3.0, 32);
+        const auto holes = std::vector<AltiumSeatingHole>{circleHole(0.0, 0.0, 0.5), circleHole(2.54, 0.0, 0.5),
+                                                          circleHole(5.08, 0.0, 0.5)};
+        const auto align = AltiumStepSeating::computeXYDelta(points, holes);
+        QVERIFY(!align.valid);
+        QVERIFY(qAbs(align.delta.x()) < 1e-6);
+        QVERIFY(qAbs(align.delta.y()) < 1e-6);
+        QVERIFY(!align.warning.isEmpty());
+    }
+
+    void testComputeXYDelta_flatPinCrossSectionAligns() {
+        // 扁平引脚矩形截面（开关/插座脚：0.62×0.15，凸包面积比 ≈0.29）——实心
+        // 判定 0.2×外接圆通过——两根脚按孔图案整体平移对齐孔中心（旧 0.3 阈值
+        // 会误杀；单根脚不足以移动放置，两根才成图案）。
+        std::vector<AltiumStepPoint> points;
+        for (double z = -3.0; z <= -0.6 + 1e-9; z += 0.3) {
+            for (const double pinX : {-2.54, 2.54}) {
+                points.push_back({pinX + 0.3, 0.925, z});
+                points.push_back({pinX + 0.3, 0.775, z});
+                points.push_back({pinX - 0.3, 0.775, z});
+                points.push_back({pinX - 0.3, 0.925, z});
+            }
+        }
+        appendLeg(points, 0.0, 0.0, 5.0, 0.0, 3.0, 32);
+        const auto holes = std::vector<AltiumSeatingHole>{circleHole(-2.54, 0.0, 0.5),
+                                                          circleHole(2.54, 0.0, 0.5)};
+        const auto align = AltiumStepSeating::computeXYDelta(points, holes);
+        QVERIFY(align.valid);
+        QVERIFY(qAbs(align.delta.x() - 0.0) < 1e-6);
+        QVERIFY(qAbs(align.delta.y() - (-0.85)) < 1e-6);
+    }
+
+    void testComputeXYDelta_meshNoiseStillLegs() {
+        // 网格三角化噪声：脚碎片质心绕真实脚轴线抖动 ±0.3mm（稀疏变形网格，
+        // PJ-313 实测）——质心取碎片中位数、漂移容差 0.45mm 仍成脚柱，两根脚的
+        // 错位补偿照常算出。
+        std::vector<AltiumStepPoint> points;
+        const double wobble[4][2] = {{0.3, 0.3}, {-0.3, 0.3}, {0.3, -0.3}, {-0.3, -0.3}};
+        for (int i = 0; i < 4; ++i) {
+            const double z = -3.0 + 0.5 * i;
+            for (const double legX : {-0.75, 2.75}) {
+                const double cx = legX + wobble[i][0];
+                const double cy = -2.88 + wobble[i][1];
+                points.push_back({cx + 0.15, cy + 0.15, z});
+                points.push_back({cx + 0.15, cy - 0.15, z});
+                points.push_back({cx - 0.15, cy - 0.15, z});
+                points.push_back({cx - 0.15, cy + 0.15, z});
+            }
+        }
+        appendLeg(points, 0.0, 0.0, 5.0, 0.0, 3.0, 32);
+        const auto holes = std::vector<AltiumSeatingHole>{circleHole(4.01, -3.15, 0.4),
+                                                          circleHole(0.51, -3.15, 0.4)};
+        const auto align = AltiumStepSeating::computeXYDelta(points, holes);
+        QVERIFY(align.valid);
+        QVERIFY(qAbs(align.delta.x() - 1.26) < 1e-6);
+        QVERIFY(qAbs(align.delta.y() - (-0.27)) < 1e-6);
+    }
+
+    void testComputeXYDelta_rimArcAroundHoleNotLeg() {
+        // 绕孔轴宽盘缘弧（mount 盘缘、脚盘 rim）：碎片实心且居中装进孔，但
+        // 绕孔心漂移为盘半径（>0.45mm）——不是垂直脚柱，invalid + warning。
+        std::vector<AltiumStepPoint> points;
+        for (int i = 0; i < 6; ++i) {
+            const double angle = M_PI / 3.0 * i;
+            const double cx = std::cos(angle) * 1.1;
+            const double cy = std::sin(angle) * 1.1;
+            points.push_back({cx + 0.2, cy, -2.0});
+            points.push_back({cx - 0.2, cy, -2.0});
+            points.push_back({cx, cy + 0.2, -2.0});
+        }
+        appendLeg(points, 0.0, 0.0, 5.0, 0.0, 3.0, 32);
+        const auto holes = std::vector<AltiumSeatingHole>{circleHole(0.0, 0.0, 0.6)};
+        const auto align = AltiumStepSeating::computeXYDelta(points, holes);
+        QVERIFY(!align.valid);
+        QVERIFY(!align.warning.isEmpty());
+    }
+
+    void testComputeXYDelta_noPassableBelowPlaneInvalid() {
+        // 板面之下只有装不进孔的宽凸缘（leg extension）——无脚碎片，invalid，
+        // 且 warning 说明孔图案存在但识别不出脚。
+        std::vector<AltiumStepPoint> points;
+        appendLeg(points, 0.0, 0.0, 0.9, -2.0, -1.0, 16);
+        appendLeg(points, 0.0, 0.0, 5.0, 0.0, 3.0, 32);
+        const auto holes = std::vector<AltiumSeatingHole>{circleHole(0.0, 0.0, 0.5)};
+        const auto align = AltiumStepSeating::computeXYDelta(points, holes);
+        QVERIFY(!align.valid);
+        QVERIFY(!align.warning.isEmpty());
+        QVERIFY(!AltiumStepSeating::computeXYDelta({}, {circleHole(0, 0, 0.5)}).valid);
+        QVERIFY(!AltiumStepSeating::computeXYDelta({{0, 0, -1}}, {}).valid);
+    }
+
+    void testComputeSeat_emptyInputs() {
+        QVERIFY(!AltiumStepSeating::computeSeat({}, {circleHole(0, 0, 0.5)}).valid);
+        QVERIFY(!AltiumStepSeating::computeSeat({{0, 0, 0}}, {}).valid);
+    }
+
+    void testComputeSeat_slotHoleFlange() {
+        // 槽孔（水平，半径 0.4，线段半长 0.6）：脚杆方形 outline 通过，
+        // 竖直方向宽凸缘不通过 → 坐面在凸缘。
+        std::vector<AltiumStepPoint> points;
+        for (double z = -4.0; z <= -1.0; z += 0.1) {
+            points.push_back({0.3, 0.2, z});
+            points.push_back({-0.3, 0.2, z});
+            points.push_back({-0.3, -0.2, z});
+            points.push_back({0.3, -0.2, z});
+        }
+        for (double z = -1.5; z <= -1.2; z += 0.1) {
+            points.push_back({0.5, 0.6, z});
+            points.push_back({-0.5, 0.6, z});
+            points.push_back({-0.5, -0.6, z});
+            points.push_back({0.5, -0.6, z});
+        }
+        appendLeg(points, 0.0, 0.0, 5.0, 0.0, 3.0);
+        const auto holes = std::vector<AltiumSeatingHole>{slotHole(0.0, 0.0, 0.4, 0.6, 0.0)};
+        const auto result = AltiumStepSeating::computeSeat(points, holes);
+        QVERIFY(result.valid);
+        QVERIFY(qAbs(result.seat - (-1.5)) < 1e-6);
+    }
+
+    void testComputeSeat_squareHoleFlange() {
+        // 方孔（半边 0.4）：脚杆方形 outline（半边 0.3）通过；宽方凸缘不通过。
+        std::vector<AltiumStepPoint> points;
+        for (double z = -4.0; z <= -1.0; z += 0.1) {
+            points.push_back({0.3, 0.3, z});
+            points.push_back({-0.3, 0.3, z});
+            points.push_back({-0.3, -0.3, z});
+            points.push_back({0.3, -0.3, z});
+        }
+        for (double z = -1.4; z <= -1.1; z += 0.1) {
+            points.push_back({0.62, 0.62, z});
+            points.push_back({-0.62, 0.62, z});
+            points.push_back({-0.62, -0.62, z});
+            points.push_back({0.62, -0.62, z});
+        }
+        appendLeg(points, 0.0, 0.0, 5.0, 0.0, 3.0);
+        const auto holes = std::vector<AltiumSeatingHole>{squareHole(0.0, 0.0, 0.4, 0.0)};
+        const auto result = AltiumStepSeating::computeSeat(points, holes);
+        QVERIFY(result.valid);
+        QVERIFY(qAbs(result.seat - (-1.4)) < 1e-6);
+    }
+
+    void testComputeSeat_sparseChordFragmentsBelowPlaneIgnored() {
+        // 稀疏 BREP：凸缘弦的孤立碎片（间距 > 分组阈值）偏出孔空腔，但单点
+        // 凸包居中即装进孔空腔——板面下的悬垂细片不阻塞下降（EC11 安装条端点、
+        // 脚尖点的语义）。真正阻塞的是稠密宽凸缘环（弦距 ≤ 阈值成连通分量，凸包
+        // 超出孔）→ 坐面在其平面 z=-1.0，更深的稀疏碎片不改变坐面。
+        std::vector<AltiumStepPoint> points;
+        for (double z = -4.0; z <= -2.0; z += 0.1) {
+            points.push_back({0.1, 0.0, z});   // 细脚杆（通过）
+        }
+        points.push_back({0.9, 0.0, -1.5});    // 更深稀疏弦碎片：板面下细片 → 忽略
+        points.push_back({-0.9, 0.0, -1.5});
+        for (double z = -1.0; z <= -0.9; z += 0.1) {
+            appendLeg(points, 0.0, 0.0, 0.8, z, z, 16);  // 稠密凸缘环（弦距 ≤ 阈值，整体超出孔 → 触板）
+        }
+        appendLeg(points, 0.0, 0.0, 5.0, 0.0, 3.0, 32);
+        const auto holes = std::vector<AltiumSeatingHole>{circleHole(0.0, 0.0, 0.5)};
+        const auto result = AltiumStepSeating::computeSeat(points, holes);
+        QVERIFY(result.valid);
+        QVERIFY(qAbs(result.seat - (-1.0)) < 1e-6);
+    }
+
+    void testComputeSeat_sparseTipRingsPassInCavity() {
+        // 稀疏 BREP：两根细脚各自的尖端稀疏弦——窄弦（宽 0.6 < 孔径）落在各自
+        // 孔空腔内刚体通过；坐面落到本体底面 z=0（稠密环）。
+        std::vector<AltiumStepPoint> points;
+        appendLeg(points, -2.54, 0.0, 0.2, -4.0, -0.6);
+        appendLeg(points, 2.54, 0.0, 0.2, -4.0, -0.6);
+        points.push_back({-2.84, 0.0, -4.0});  // 左脚尖端稀疏弦（宽 0.6 < 孔径）
+        points.push_back({-2.24, 0.0, -4.0});
+        points.push_back({2.24, 0.0, -4.0});   // 右脚尖端稀疏弦
+        points.push_back({2.84, 0.0, -4.0});
+        appendLeg(points, 0.0, 0.0, 5.0, 0.0, 3.0, 32);
+        const auto holes = std::vector<AltiumSeatingHole>{circleHole(-2.54, 0.0, 0.5), circleHole(2.54, 0.0, 0.5)};
+        const auto result = AltiumStepSeating::computeSeat(points, holes);
+        QVERIFY(result.valid);
+        QVERIFY(qAbs(result.seat - 0.0) < 1e-6);
+    }
+
+    void testComputeSeat_denseBodyRingBlocksSlice() {
+        // 稠密采样：本体底缘环沿 Ø7.8 环排布（弦距 ≤ 分组阈值 → 整个环一个
+        // 连通分量），凸包远超 tiny 孔 → 切片 z=0 触板（“除了脚还有别的东西”
+        // 即碰撞，再往下坐没有意义）。坐面恰在环平面 z=0，本体不陷入板面。
+        std::vector<AltiumStepPoint> points;
+        appendLeg(points, -3.5, 0.0, 0.2, -4.0, -0.1);   // 细脚（通过孔）
+        appendLeg(points, 3.5, 0.0, 0.2, -4.0, -0.1);
+        appendLeg(points, 0.0, 0.0, 3.9, 0.0, 2.0, 48);  // 稠密底缘环（弦距 0.51 ≤ 阈值 0.6）
+        const auto holes = std::vector<AltiumSeatingHole>{circleHole(-3.5, 0.0, 0.3), circleHole(3.5, 0.0, 0.3)};
+        const auto result = AltiumStepSeating::computeSeat(points, holes);
+        QVERIFY(result.valid);
+        QVERIFY(qAbs(result.seat - 0.0) < 1e-6);
+    }
+
+    void testComputeSeat_denseCloud() {
+        // 性能与稳定性：3 孔 × 300 切片 × 120 顶点 ≈ 10.8 万点。
+        std::vector<AltiumStepPoint> points;
+        for (double cx : {-2.54, 0.0, 2.54}) {
+            appendLeg(points, cx, 0.0, 0.25, -10.0, -0.1, 120);
+        }
+        appendLeg(points, 0.0, 0.0, 6.0, 0.0, 5.0, 120);
+        const auto holes = std::vector<AltiumSeatingHole>{circleHole(-2.54, 0.0, 0.5), circleHole(0.0, 0.0, 0.5),
+                                                         circleHole(2.54, 0.0, 0.5)};
+        const auto result = AltiumStepSeating::computeSeat(points, holes);
+        QVERIFY(result.valid);
+        QVERIFY(qAbs(result.seat - 0.0) < 1e-6);  // 无凸缘 → 本体底面回退
+    }
+
+    void testConvexHull_duplicatePoints() {
+        std::vector<QPointF> points = {{0, 0}, {0, 0}, {10, 0}, {10, 0}, {10, 10}, {0, 10}};
+        const auto hull = AltiumStepSeating::convexHull(points);
+        QCOMPARE(hull.size(), 4u);
+    }
+
+};
+
+QTEST_GUILESS_MAIN(TestAltiumStepSeating)
+#include "test_altium_step_seating.moc"
