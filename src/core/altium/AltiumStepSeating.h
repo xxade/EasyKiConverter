@@ -18,6 +18,28 @@ struct AltiumStepPoint {
 };
 
 /**
+ * @brief 模型放置的平面投影框架：Altium 按 ROTX/ROTY/ROTZ 旋转 STEP 网格后再加
+ *        XY 平移，故渲染坐标 = M·p_step + t（M 为三轴旋转矩阵的 2×2 左上块）。
+ * @details 孔、脚、网格中心都只在各自的平面里比较；把封装焊盘坐标投回 STEP
+ *          坐标系必须用 M⁻¹，否则绕 Z 轴旋转过的模型（EasyEDA 常配 90/270）
+ *          的脚图案会与孔图案正交——脚看起来“在孔里”只是方形图案的巧合。
+ *          ROTX/ROTY=180 使 M 成为反射（mirrored=true）：手性反转，XY 投影仍
+ *          正确，但 Z 被翻转，下降首触的“板下”语义不再适用（调用方须改用
+ *          包围盒底面规则）。
+ */
+struct AltiumModelFrame {
+    double a = 1.0;  ///< M[0][0]。
+    double b = 0.0;  ///< M[0][1]。
+    double c = 0.0;  ///< M[1][0]。
+    double d = 1.0;  ///< M[1][1]。
+    bool mirrored = false;  ///< det(M) < 0（绕 X 或 Y 轴 180° 翻转所致）。
+
+    QPointF toRender(const QPointF& point) const;    ///< STEP 坐标 → 渲染平面坐标。
+    QPointF toStep(const QPointF& point) const;      ///< 渲染平面坐标 → STEP 坐标。
+    double angleToStep(double renderDeg) const;      ///< 方向角逆投影（度 → 度）。
+};
+
+/**
  * @brief 通孔在模型坐标系中的几何形状（毫米）。
  */
 struct AltiumSeatingHole {
@@ -66,11 +88,15 @@ struct AltiumXYAlign {
  *          上的宽轮廓（本体底缘环、凸缘、安装耳片）即使形状装得进孔形状也不
  *          算通行，下探即与板面碰撞；脚与孔按同一 origin authored（XY 放置把
  *          网格中心对齐封装原点），脚轴线落在孔轴上；脚弯折只要弯后轮廓仍在
- *          孔空腔内仍通过。例外：凸包平移到孔中心后能装进孔空腔的碎片（细
- *          脚、脚尖点——脚图案与孔图案对齐即可穿孔）位于板面之下（Z<0）时
- *          不阻塞下降——它们悬在板背面侧，不触板面；装不进孔的碎片（脚
- *          extension 凸缘的宽弦、安装耳片）在其平面触板停住——约束下降的是
- *          与孔空腔不相容的轮廓（本体、凸缘）。分量分组阈值几何推导：
+ *          孔空腔内仍通过。板面之下（Z<0）窄碎片的例外：凸包平移到孔中心后能
+ *          装进孔形状（脚图案与孔图案错位时本该穿孔）的碎片，只有确实是一根
+ *          “穿过板的柱子”时才不阻塞下降——柱子有竖向延伸（跨多个切片），或其
+ *          最低切片已穿出板的下表面（Z < −板厚）。只剩单层切片又留在板厚之内的
+ *          碎片不是柱子，而是本体的一条水平棱边/台阶（G5V-2 角部卡扣实测只有
+ *          z=−0.40 一层），它在自己平面触板停住，否则本体沉入板下；装不进孔的
+ *          宽碎片（脚 extension 凸缘的宽弦、球头、安装耳片）一律是碰撞，不参与
+ *          该例外——约束下降的是与孔空腔不相容的轮廓（本体、凸缘）。分量分组
+ *          阈值几何推导：
  *          不超过孔间最小间距的一半——相邻孔通道必然分离；宽轮廓的网格弦保持
  *          连通，其凸包超出孔空腔即判触板。切片能通过即进入孔空腔不触板；最先
  *          不能通过的切片触板即停，坐面 = 其 Z，再往下坐没有意义。全部切片可
@@ -84,6 +110,16 @@ public:
      * @return 顶点列表；超出 outlierLimit 的占位点被忽略。
      */
     static std::vector<AltiumStepPoint> parseStepVertices(const QByteArray& stepData);
+
+    /**
+     * @brief 求模型放置的平面投影框架（见 AltiumModelFrame）。
+     * @param rotXDeg 绕 X 轴旋转角（度）。
+     * @param rotYDeg 绕 Y 轴旋转角（度）。
+     * @param rotZDeg 绕 Z 轴旋转角（度）。
+     * @return 三轴旋转矩阵 R = Rz·Ry·Rx 的 2×2 左上块；仅当 rotX/rotY 是 180°
+     *         的整数倍时该块封闭（不含 Z 分量），其余角度按同一公式投影。
+     */
+    static AltiumModelFrame modelFrame(double rotXDeg, double rotYDeg, double rotZDeg);
 
     /**
      * @brief 计算点集的凸包（单调链算法）。

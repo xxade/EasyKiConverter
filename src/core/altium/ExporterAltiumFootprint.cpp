@@ -342,23 +342,28 @@ AltiumPcbComponent ExporterAltiumFootprint::convertFootprint(const IR::Footprint
                 // stepOffset 不使用：它由共享的几何中心计算得出，会被 SolidWorks
                 // 构造几何的大坐标顶点污染；EasyEDA 的 translation 也不作用于 STEP。
                 double bMinX = 0.0, bMaxX = 0.0, bMinY = 0.0, bMaxY = 0.0, bMinZ = 0.0, bMaxZ = 0.0;
-                double legX = 0.0, legY = 0.0;  // 最低顶点（脚尖）中心（毫米，模型原始坐标）。
+                double legX = 0.0, legY = 0.0;  // 脚尖（最低顶点）中心（毫米，模型原始坐标）。
                 const bool boundsOk = stepVertexBounds(model.stepData, &bMinX, &bMaxX, &bMinY, &bMaxY, &bMinZ, &bMaxZ, &legX, &legY);
+                // Altium 先按 ROTX/ROTY/ROTZ 旋转网格再平移，故放置补偿要把模型侧
+                // 中心投到渲染平面再相减；绕 Z 轴 90/270 的模型（EasyEDA 常见）
+                // 脚图案/网格中心随之旋转，忽略旋转会把方形脚图案误判为已对齐。
+                const AltiumModelFrame frame = AltiumStepSeating::modelFrame(model.rotX, model.rotY, model.rotZ);
                 if (hasThroughHolePad) {
                     // 通孔封装：安装孔（最大钻孔焊盘/机械孔）中心对齐模型脚尖（最低
                     // 顶点带）中心，消除 EasyEDA authoring 中模型与孔位的偏差；
                     // 脚图案与孔图案的残余错位由 seating 阶段按孔位脚组质心补偿。
-                    model.x = AltiumCoord::mmToRaw(mountHoleRelX) - AltiumCoord::mmToRaw(legX);
+                    const QPointF legRender = frame.toRender(QPointF(legX, legY));
+                    model.x = AltiumCoord::mmToRaw(mountHoleRelX) - AltiumCoord::mmToRaw(legRender.x());
                     // Y：画布偏移镜像后取负，脚尖中心同向补偿（XY = 孔中心 − 脚尖中心）。
-                    model.y = AltiumCoord::mmToRaw(-mountHoleRelY) - AltiumCoord::mmToRaw(legY);
+                    model.y = AltiumCoord::mmToRaw(-mountHoleRelY) - AltiumCoord::mmToRaw(legRender.y());
                 } else {
                     // SMD：XY = 焊盘中心相对图元包围盒中心的偏移（小偏移补偿），减去
                     // STEP 网格顶点包围盒中心使模型按几何中心对齐原点（KiCad 语义）。
-                    const double meshCenterX = boundsOk ? (bMinX + bMaxX) / 2.0 : 0.0;
-                    const double meshCenterY = boundsOk ? (bMinY + bMaxY) / 2.0 : 0.0;
-                    model.x = AltiumCoord::mmToRaw(padOffsetX) - AltiumCoord::mmToRaw(meshCenterX);
+                    const QPointF meshCenter = frame.toRender(
+                        boundsOk ? QPointF((bMinX + bMaxX) / 2.0, (bMinY + bMaxY) / 2.0) : QPointF(0.0, 0.0));
+                    model.x = AltiumCoord::mmToRaw(padOffsetX) - AltiumCoord::mmToRaw(meshCenter.x());
                     // Y：画布偏移镜像后取负。
-                    model.y = AltiumCoord::mmToRaw(-padOffsetY) - AltiumCoord::mmToRaw(meshCenterY);
+                    model.y = AltiumCoord::mmToRaw(-padOffsetY) - AltiumCoord::mmToRaw(meshCenter.y());
                 }
                 component.models.append(model);
             }
@@ -771,18 +776,20 @@ void ExporterAltiumFootprint::generateComponentBody(AltiumPcbComponent& componen
                              &legTipX, &legTipY);
         if (stepParsed) {
             stepVertices = AltiumStepSeating::parseStepVertices(model.stepData);
-            // 孔投影到模型 STEP 坐标系：图元镜像后焊盘坐标已是 Altium 渲染
-            // 坐标系，模型按 STEP 原始坐标直放在同一原点（目视验证全部通孔
-            // 模型直放对位），故孔的 STEP 坐标 = 焊盘坐标 − 模型 XY 放置偏移，
-            // 不取反；槽/方孔角度取反（Y 镜像下角度 θ → −θ）。
+            // Altium 渲染 = M·p_step + XY 平移（M 见 modelFrame）：孔的 STEP 坐标
+            // 必须按 M⁻¹ 投回模型坐标系，否则绕 Z 旋转 90/270 的模型脚图案与孔
+            // 图案正交却因方形图案误判为“已对齐”。图元镜像后焊盘坐标已是 Altium
+            // 渲染坐标系，故先取 (焊盘 − 模型 XY)，再逆投影；槽/方孔角度同样经
+            // M⁻¹ 折算。
+            const AltiumModelFrame frame = AltiumStepSeating::modelFrame(model.rotX, model.rotY, model.rotZ);
             const auto buildHoles = [&]() {
                 std::vector<AltiumSeatingHole> holes;
                 const bool holeDebug = std::getenv("EKC_SEAT_DEBUG") != nullptr;
                 for (const auto& pad : component.pads) {
                     if (pad.holeSize > AltiumCoord::mmToRaw(0.2)) {
                         AltiumSeatingHole hole;
-                        hole.center = QPointF((pad.locationX - model.x) * 0.0254 / 10000.0,
-                                              (pad.locationY - model.y) * 0.0254 / 10000.0);
+                        hole.center = frame.toStep(QPointF((pad.locationX - model.x) * 0.0254 / 10000.0,
+                                                           (pad.locationY - model.y) * 0.0254 / 10000.0));
                         hole.radius = pad.holeSize * 0.0254 / 10000.0 / 2.0;
                         if (holeDebug) {
                             fprintf(stderr, "[holes] %s hole x=%.2f y=%.2f r=%.2f\n",
@@ -794,11 +801,11 @@ void ExporterAltiumFootprint::generateComponentBody(AltiumPcbComponent& componen
                             // 槽孔：胶囊形，中心线段总长 = 槽总长 − 钻孔直径。
                             hole.shape = AltiumSeatingHole::Shape::Slot;
                             hole.segmentHalfLength = (slotLengthMm - hole.radius * 2.0) / 2.0;
-                            hole.rotationDeg = -pad.holeRotation;
+                            hole.rotationDeg = frame.angleToStep(-pad.holeRotation);
                         } else if (pad.holeType == 1) {
                             // 方孔：边长 = 钻孔直径。
                             hole.shape = AltiumSeatingHole::Shape::Square;
-                            hole.rotationDeg = -pad.holeRotation;
+                            hole.rotationDeg = frame.angleToStep(-pad.holeRotation);
                         }
                         holes.push_back(hole);
                     }
@@ -807,6 +814,17 @@ void ExporterAltiumFootprint::generateComponentBody(AltiumPcbComponent& componen
             };
             if (mountDrill > 0.0) {
                 seatingHoles = buildHoles();
+            }
+            // 绕 X/Y 轴 180° 的模型 Z 被翻转：板下（Z<0）语义失效，脚柱识别与下降
+            // 首触都不适用——如实告警并回退包围盒底面贴板，不猜几何。
+            if (frame.mirrored) {
+                if (hasThroughHolePad) {
+                    fprintf(stderr, "[warn] %s XY: model is flipped about X/Y (ROTX=%.0f ROTY=%.0f); "
+                                    "leg-to-hole alignment and hole-passability seating do not apply, "
+                                    "bbox-bottom lift fallback\n",
+                            component.name.toLatin1().constData(), model.rotX, model.rotY);
+                }
+                seatingHoles.clear();
             }
             // 通孔元件 XY 自动对位：脚↔孔图案的全候选刚体平移搜索（见
             // computeXYDelta）——所有脚落进各自孔且所有孔有脚才无告警；覆盖不
@@ -824,8 +842,10 @@ void ExporterAltiumFootprint::generateComponentBody(AltiumPcbComponent& componen
                 if (std::hypot(xyAlign.delta.x(), xyAlign.delta.y()) > 1e-6) {
                     fprintf(stderr, "[xyadj] %s delta=(%.3f,%.3f)\n",
                             component.name.toLatin1().constData(), xyAlign.delta.x(), xyAlign.delta.y());
-                    model.x += AltiumCoord::mmToRaw(xyAlign.delta.x());
-                    model.y += AltiumCoord::mmToRaw(xyAlign.delta.y());
+                    // δ 在 STEP 坐标系里算出，平移作用在渲染平面：t += M·δ。
+                    const QPointF deltaRender = frame.toRender(xyAlign.delta);
+                    model.x += AltiumCoord::mmToRaw(deltaRender.x());
+                    model.y += AltiumCoord::mmToRaw(deltaRender.y());
                     seatingHoles = buildHoles();
                 }
             }

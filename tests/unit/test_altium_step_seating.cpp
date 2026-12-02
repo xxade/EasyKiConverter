@@ -6,6 +6,8 @@
  * - 凸包（正常/共线/退化输入）
  * - 孔形状包含判定（圆/槽/方，含旋转）
  * - outline 通过孔（刚体凸包 containment：偏移孔轴的 outline 不通过，含旋转槽孔）
+ * - 模型平面投影框架 modelFrame/AltiumModelFrame（绕 Z 象限角、绕 X/Y 180° 反射、
+ *   往返一致、槽/方孔方向角逆投影）
  * - computeXYDelta：XY 自动对位（板面之下实心脚柱独立识别、候选平移 {孔−脚}∪
  *   {最近孔向量中位数}∪{0} 全搜索 + 二分匹配（脚轴落孔轴容差=孔半径−脚内切
  *   半径+0.15）：所有脚进孔且所有孔有脚 valid；已对齐 δ=0 不动；对称图案分轴
@@ -13,8 +15,9 @@
  *   覆盖；覆盖不足半数/间距不匹配不动 + warning 逐脚逐孔；超 8mm 部分覆盖不动，
  *   全部脚进孔的平移不受上限约束（EC11 式 9.7mm authoring 错位照常对齐））
  * - computeSeat：下降首触坐面（凸缘、弯脚肩触板、球头尖端触板、本体底面、
- *   多孔独立通道、槽/方孔凸缘、板面下偏轴细脚/稀疏弦碎片忽略（居中本可穿孔
- *   的悬垂细片不阻塞下降）、板面下宽凸缘触板、板面上细碎片触板、孔内尖环
+ *   多孔独立通道、槽/方孔凸缘、板面下偏轴细脚/稀疏弦碎片忽略（悬垂细片不阻塞
+ *   下降：柱有竖向延伸或已穿出板下表面）、单层本体棱边留在板厚内则触板（G5V-2
+ *   角部卡扣沉板修复）、板面下宽凸缘触板、板面上细碎片触板、孔内尖环
  *   通过、稠密宽环整体不通过、空输入、切片量化、XY 无关性：模型与孔同步平移
  *   不改变坐面；脚图案与孔图案错开时板面下细脚忽略、坐面落本体底面；脚宽于
  *   钻孔（无间隙）时触板坐面在脚尖）
@@ -392,6 +395,104 @@ private slots:
         QVERIFY(qAbs(result.seat - 0.0) < 1e-6);
     }
 
+    void testModelFrame_identity() {
+        const AltiumModelFrame frame = AltiumStepSeating::modelFrame(0.0, 0.0, 0.0);
+        QVERIFY(!frame.mirrored);
+        const QPointF p = frame.toRender(QPointF(1.5, -2.5));
+        QVERIFY(qAbs(p.x() - 1.5) < 1e-9);
+        QVERIFY(qAbs(p.y() - (-2.5)) < 1e-9);
+        const QPointF q = frame.toStep(QPointF(1.5, -2.5));
+        QVERIFY(qAbs(q.x() - 1.5) < 1e-9);
+        QVERIFY(qAbs(q.y() - (-2.5)) < 1e-9);
+    }
+
+    void testModelFrame_rotZQuarters() {
+        // 绕 Z 90°：渲染平面里 +x 轴变成 +y 轴（右手系逆时针）；270° 反之。
+        const AltiumModelFrame z90 = AltiumStepSeating::modelFrame(0.0, 0.0, 90.0);
+        QVERIFY(!z90.mirrored);
+        QVERIFY(qAbs(z90.toRender(QPointF(1.0, 0.0)).y() - 1.0) < 1e-9);
+        QVERIFY(qAbs(z90.toRender(QPointF(1.0, 0.0)).x()) < 1e-9);
+        QVERIFY(qAbs(z90.toStep(QPointF(0.0, 1.0)).x() - 1.0) < 1e-9);
+        const AltiumModelFrame z270 = AltiumStepSeating::modelFrame(0.0, 0.0, 270.0);
+        QVERIFY(!z270.mirrored);
+        // LED-ARRAY 实测：脚 (±1.27, 1.83) 在 270° 下渲染为 (1.83, ∓1.27)。
+        const QPointF leg = z270.toRender(QPointF(1.27, 1.83));
+        QVERIFY(qAbs(leg.x() - 1.83) < 1e-9);
+        QVERIFY(qAbs(leg.y() - (-1.27)) < 1e-9);
+        // 往返一致。
+        for (const QPointF& p : {QPointF(1.27, 1.83), QPointF(-3.0, 4.5), QPointF(0.0, 0.0)}) {
+            const QPointF round = z270.toStep(z270.toRender(p));
+            QVERIFY(qAbs(round.x() - p.x()) < 1e-9);
+            QVERIFY(qAbs(round.y() - p.y()) < 1e-9);
+        }
+    }
+
+    void testModelFrame_flipsAreMirrored() {
+        // 绕 X 180° → Y 轴反向（手性反转）；绕 Y 180° → X 轴反向。
+        const AltiumModelFrame fx = AltiumStepSeating::modelFrame(180.0, 0.0, 0.0);
+        QVERIFY(fx.mirrored);
+        QVERIFY(qAbs(fx.toRender(QPointF(2.0, 3.0)).x() - 2.0) < 1e-9);
+        QVERIFY(qAbs(fx.toRender(QPointF(2.0, 3.0)).y() - (-3.0)) < 1e-9);
+        const AltiumModelFrame fy = AltiumStepSeating::modelFrame(0.0, 180.0, 0.0);
+        QVERIFY(fy.mirrored);
+        QVERIFY(qAbs(fy.toRender(QPointF(2.0, 3.0)).x() - (-2.0)) < 1e-9);
+        QVERIFY(qAbs(fy.toRender(QPointF(2.0, 3.0)).y() - 3.0) < 1e-9);
+        // 两个翻转合成 180° 绕 Z（手性恢复）。
+        const AltiumModelFrame both = AltiumStepSeating::modelFrame(180.0, 180.0, 0.0);
+        QVERIFY(!both.mirrored);
+        QVERIFY(qAbs(both.toRender(QPointF(2.0, 3.0)).x() - (-2.0)) < 1e-9);
+        QVERIFY(qAbs(both.toRender(QPointF(2.0, 3.0)).y() - (-3.0)) < 1e-9);
+    }
+
+    void testModelFrame_angleToStep() {
+        // 槽孔方向角随框架逆投影：rotZ=90 时渲染 0° 对应 STEP −90°。
+        const AltiumModelFrame z90 = AltiumStepSeating::modelFrame(0.0, 0.0, 90.0);
+        QVERIFY(qAbs(z90.angleToStep(0.0) - (-90.0)) < 1e-6);
+        QVERIFY(qAbs(z90.angleToStep(90.0)) < 1e-6);
+        // 反射框架里角度按镜像折算（X 轴反射：θ → 180−θ）。
+        const AltiumModelFrame fy = AltiumStepSeating::modelFrame(0.0, 180.0, 0.0);
+        QVERIFY(qAbs(fy.angleToStep(30.0) - 150.0) < 1e-6);
+        const AltiumModelFrame ident = AltiumStepSeating::modelFrame(0.0, 0.0, 0.0);
+        QVERIFY(qAbs(ident.angleToStep(37.0) - 37.0) < 1e-6);
+    }
+
+    void testComputeXYDelta_rotatedModelNeedsHoleBackProjection() {
+        // LED-ARRAY 实测场景：模型绕 Z 转 270°（EasyEDA authoring），脚在 STEP
+        // 坐标系里是 (±1.27, 1.83/4.37)，孔在渲染坐标系里是 (1.83/4.37, ±1.27)。
+        // 逆投影后两者在同一平面里逐一对齐（δ=0、4/4 全覆盖）；不做逆投影时同一
+        // 组孔与脚正交——方形图案下“看起来对齐”纯属巧合。
+        const AltiumModelFrame frame = AltiumStepSeating::modelFrame(0.0, 0.0, 270.0);
+        std::vector<AltiumStepPoint> points;
+        for (const double legX : {-1.27, 1.27}) {
+            for (const double legY : {1.83, 4.37}) {
+                appendLeg(points, legX, legY, 0.2, -4.0, -0.6);
+            }
+        }
+        appendLeg(points, 0.0, 0.0, 5.0, 0.0, 3.0, 32);
+        const std::vector<QPointF> padsRender = {{1.83, -1.27}, {1.83, 1.27}, {4.37, -1.27}, {4.37, 1.27}};
+        std::vector<AltiumSeatingHole> holes;
+        for (const QPointF& pad : padsRender) {
+            holes.push_back(circleHole(frame.toStep(pad).x(), frame.toStep(pad).y(), 0.55));
+        }
+        const AltiumXYAlign align = AltiumStepSeating::computeXYDelta(points, holes);
+        QVERIFY(align.valid);
+        QVERIFY(align.legsTotal == 4);
+        QVERIFY(align.legsPlaced == 4);
+        QVERIFY(align.holesFilled == 4);
+        QVERIFY(qAbs(align.delta.x()) < 1e-6);
+        QVERIFY(qAbs(align.delta.y()) < 1e-6);
+        // 同一批孔不逆投影（旧行为）：方形脚图案绕心旋转后与自身重合，于是
+        // “自信满满”地报全覆盖并给出 3.1mm 平移——正是肉眼看到的歪。
+        std::vector<AltiumSeatingHole> naive;
+        for (const QPointF& pad : padsRender) {
+            naive.push_back(circleHole(pad.x(), pad.y(), 0.55));
+        }
+        const AltiumXYAlign unrotated = AltiumStepSeating::computeXYDelta(points, naive);
+        QVERIFY(unrotated.legsPlaced == 4);
+        QVERIFY(qAbs(unrotated.delta.x() - 3.1) < 1e-6);
+        QVERIFY(qAbs(unrotated.delta.y() - (-3.1)) < 1e-6);
+    }
+
     void testComputeXYDelta_offsetLegsAlignToHoles() {
         // 脚完全偏出孔（库 authoring 错位）：候选位移把脚质心对齐孔中心，使所有
         // 脚刚体落进最近孔空腔——delta = 孔 − 脚质心（两根脚共用同一错位）。
@@ -672,17 +773,41 @@ private slots:
         QVERIFY(qAbs(result.seat - (-1.4)) < 1e-6);
     }
 
-    void testComputeSeat_sparseChordFragmentsBelowPlaneIgnored() {
-        // 稀疏 BREP：凸缘弦的孤立碎片（间距 > 分组阈值）偏出孔空腔，但单点
-        // 凸包居中即装进孔空腔——板面下的悬垂细片不阻塞下降（EC11 安装条端点、
-        // 脚尖点的语义）。真正阻塞的是稠密宽凸缘环（弦距 ≤ 阈值成连通分量，凸包
-        // 超出孔）→ 坐面在其平面 z=-1.0，更深的稀疏碎片不改变坐面。
+    void testComputeSeat_singleSliceFragmentIsBodyEdgeNotLeg() {
+        // 同上几何，但稀疏弦碎片只有一层切片（z=-1.0 一个平面）：柱没有竖向延伸，
+        // 它不是脚而是本体的一条水平棱边/台阶——本体的一部分，在其平面触板停住。
+        // G5V-2 实测：角部卡扣只有 z=-0.40 一层，旧规则把它当悬垂细片放行，本体
+        // 因此沉入板下。
         std::vector<AltiumStepPoint> points;
         for (double z = -4.0; z <= -2.0; z += 0.1) {
             points.push_back({0.1, 0.0, z});   // 细脚杆（通过）
         }
-        points.push_back({0.9, 0.0, -1.5});    // 更深稀疏弦碎片：板面下细片 → 忽略
-        points.push_back({-0.9, 0.0, -1.5});
+        points.push_back({0.9, 0.0, -1.0});    // 单层碎片 → 本体棱边 → 碰撞
+        points.push_back({-0.9, 0.0, -1.0});
+        for (double z = -0.5; z <= -0.4; z += 0.1) {
+            appendLeg(points, 0.0, 0.0, 0.8, z, z, 16);  // 稠密凸缘环（更浅）
+        }
+        appendLeg(points, 0.0, 0.0, 5.0, 0.0, 3.0, 32);
+        const auto holes = std::vector<AltiumSeatingHole>{circleHole(0.0, 0.0, 0.5)};
+        const auto result = AltiumStepSeating::computeSeat(points, holes);
+        QVERIFY(result.valid);
+        QVERIFY(qAbs(result.seat - (-1.0)) < 1e-6);
+    }
+
+    void testComputeSeat_sparseChordFragmentsBelowPlaneIgnored() {
+        // 稀疏 BREP：凸缘弦的孤立碎片（间距 > 分组阈值）偏出孔空腔，但单点
+        // 凸包居中即装进孔空腔——其垂直柱跨多个切片（有竖向延伸），是一根柱状的
+        // 爪/脚，脚图案错位时整根悬在板背面侧，不阻塞下降（EC11 安装爪的语义）。
+        // 真正阻塞的是稠密宽凸缘环（弦距 ≤ 阈值成连通分量，凸包超出孔）→ 坐面在
+        // 其平面 z=-1.0。
+        std::vector<AltiumStepPoint> points;
+        for (double z = -4.0; z <= -2.0; z += 0.1) {
+            points.push_back({0.1, 0.0, z});   // 细脚杆（通过）
+        }
+        points.push_back({0.9, 0.0, -2.0});    // 稀疏弦碎片柱（两层 → 柱状脚）→ 忽略
+        points.push_back({-0.9, 0.0, -2.0});
+        points.push_back({0.9, 0.0, -1.7});
+        points.push_back({-0.9, 0.0, -1.7});
         for (double z = -1.0; z <= -0.9; z += 0.1) {
             appendLeg(points, 0.0, 0.0, 0.8, z, z, 16);  // 稠密凸缘环（弦距 ≤ 阈值，整体超出孔 → 触板）
         }
