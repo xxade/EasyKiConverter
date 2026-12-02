@@ -321,16 +321,17 @@ private slots:
     }
 
     void testComputeSeat_legOffsetFromHoleAxis() {
-        // 脚整体偏离孔轴（源数据 XY 错位）：细脚凸包居中能装进孔空腔（脚图案
-        // 与孔图案对齐即可穿孔）且位于板面之下——悬垂细片不触板面、不阻塞
-        // 下降；坐面落本体底面 z=0。
+        // 脚整体偏离孔轴（源数据 XY 错位，超出任何平移可补偿的量级）：Ø0.4 实心柱
+        // 延伸 3.4mm、离孔 3mm 级——它不是网格噪声残片（那是非实心的点/弦，仍悬垂），
+        // 而是一根实实在在对不上孔的脚，在自己最低切片触板停住（RK09 支撑耳同一
+        // 判据：坐面 −4.0，元件坐在脚尖上而不是本体沉到板下）。
         std::vector<AltiumStepPoint> points;
-        appendLeg(points, 3.0, 4.0, 0.2, -4.0, -0.6);        // 偏离孔轴的细脚（板面下，忽略）
-        appendLeg(points, 3.0, 4.0, 5.0, 0.0, 3.0, 32);      // 本体底面 z=0（不通过）
+        appendLeg(points, 3.0, 4.0, 0.2, -4.0, -0.6);        // 偏离孔轴的实心脚 → 触板
+        appendLeg(points, 3.0, 4.0, 5.0, 0.0, 3.0, 32);      // 本体底面 z=0
         const auto holes = std::vector<AltiumSeatingHole>{circleHole(0.0, 0.0, 0.5)};
         const auto result = AltiumStepSeating::computeSeat(points, holes);
         QVERIFY(result.valid);
-        QVERIFY(qAbs(result.seat - 0.0) < 1e-6);
+        QVERIFY(qAbs(result.seat - (-4.0)) < 1e-6);
     }
 
     void testComputeSeat_wideFlangeBelowPlaneBlocks() {
@@ -360,16 +361,17 @@ private slots:
     }
 
     void testComputeSeat_holePatternMismatch() {
-        // 孔位图案与脚位错开：错位的细脚（凸包居中能装进孔空腔、板面之下）
-        // 忽略——脚图案/孔图案错位不抬升元件，坐面落本体底面 z=0。
+        // 孔位图案与脚位错开：错开的那根是 Ø0.4 实心柱（延伸 3.4mm、离任何孔
+        // ≥2.5mm）——对不上孔的实心脚在自己最低切片触板（−4.0），不是悬垂；
+        // 对齐的孔由另一根脚穿过。网格噪声残片（非实心点/弦）的悬垂豁免不受影响。
         std::vector<AltiumStepPoint> points;
-        appendLeg(points, -2.54, 0.0, 0.2, -4.0, -0.6);      // 错开孔位（板面下细脚，忽略）
+        appendLeg(points, -2.54, 0.0, 0.2, -4.0, -0.6);      // 错开孔位的实心脚 → 触板
         appendLeg(points, 2.54, 0.0, 0.2, -4.0, -0.6);       // 对齐孔 0 → 通过
         appendLeg(points, 0.0, 0.0, 5.0, 0.0, 3.0, 32);
         const auto holes = std::vector<AltiumSeatingHole>{circleHole(-5.08, 0.0, 0.5), circleHole(0.0, 0.0, 0.5)};
         const auto result = AltiumStepSeating::computeSeat(points, holes);
         QVERIFY(result.valid);
-        QVERIFY(qAbs(result.seat - 0.0) < 1e-6);
+        QVERIFY(qAbs(result.seat - (-4.0)) < 1e-6);
     }
 
     void testComputeSeat_legWiderThanHoleSeatsAtTip() {
@@ -385,17 +387,18 @@ private slots:
         QVERIFY(qAbs(result.seat - (-4.0)) < 1e-6);
     }
 
-    void testComputeSeat_spacingMismatchIgnoresThinLegs() {
-        // 脚间距与孔间距不一致：板面之下的细脚凸包居中能装进孔空腔（错距只是
-        // 图案错位的表象）——不阻塞下降；坐面落本体底面 z=0（稠密环凸包超出孔）。
+    void testComputeSeat_spacingMismatchStopsAtMisalignedSolidLeg() {
+        // 脚间距与孔间距不一致：偏轴的 Ø0.4 实心柱（延伸 3.4mm、离孔 2.54mm）
+        // 在自己最低切片触板——错距的图案对不上孔，实心脚不是悬垂残片；
+        // 对齐孔的那根照常穿过。坐面 −4.0（脚尖），不是本体底面。
         std::vector<AltiumStepPoint> points;
-        appendLeg(points, -2.54, 0.0, 0.2, -4.0, -0.6);      // 偏轴细脚（忽略）
+        appendLeg(points, -2.54, 0.0, 0.2, -4.0, -0.6);      // 偏轴实心脚 → 触板
         appendLeg(points, 2.54, 0.0, 0.2, -4.0, -0.6);       // 对齐孔 2.54 → 通过
         appendLeg(points, 0.0, 0.0, 5.0, 0.0, 3.0, 32);
         const auto holes = std::vector<AltiumSeatingHole>{circleHole(-5.08, 0.0, 0.5), circleHole(2.54, 0.0, 0.5)};
         const auto result = AltiumStepSeating::computeSeat(points, holes);
         QVERIFY(result.valid);
-        QVERIFY(qAbs(result.seat - 0.0) < 1e-6);
+        QVERIFY(qAbs(result.seat - (-4.0)) < 1e-6);
     }
 
     void testModelFrame_identity() {

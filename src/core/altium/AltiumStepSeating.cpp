@@ -681,9 +681,9 @@ AltiumSeatingResult AltiumStepSeating::computeSeat(const std::vector<AltiumStepP
         double maxZ = 0.0;
         double axisDist = 0.0;   ///< 柱轴到最近孔轴的距离（聚柱完成后算）。
         bool solid = false;      ///< 柱内是否存在实心截面（凸包面积 ≥ 0.2×外接圆）。
+        bool overlapsHole = false;   ///< 柱轴与其半径的圆是否与某孔空腔相交（截面冲着孔口）。
         bool onLeg = false;      ///< 柱是否贴上某根识别出的脚（含张脚容差）。
         bool atHole = false;     ///< 柱轴是否落在某个孔的空腔内（离轴 ≤ 孔半径+噪声）。
-        bool hasSingleVertex = false;  ///< 柱内是否有单顶点碎片（纯采样残片，无宽度）。
     };
     std::vector<narrowColumn> narrowColumns;
     for (const auto& slice : slices) {
@@ -712,13 +712,12 @@ AltiumSeatingResult AltiumStepSeating::computeSeat(const std::vector<AltiumStepP
                 }
             }
             if (match == nullptr) {
-                narrowColumns.push_back({centroid, radius, slice.first, slice.first, 0.0, fragmentSolid, false,
-                                         false, hull.size() < 2});
+                narrowColumns.push_back({centroid, radius, slice.first, slice.first, 0.0, fragmentSolid,
+                                         false, false, false});
             } else {
                 match->minZ = std::min(match->minZ, slice.first);
                 match->maxZ = std::max(match->maxZ, slice.first);
                 match->solid = match->solid || fragmentSolid;
-                match->hasSingleVertex = match->hasSingleVertex || hull.size() < 2;
             }
         }
     }
@@ -731,6 +730,13 @@ AltiumSeatingResult AltiumStepSeating::computeSeat(const std::vector<AltiumStepP
         for (const AltiumSeatingHole& hole : holes) {
             if (holeAxisDistance(column.centroid, hole) <= hole.radius + legAxisNoiseTolerance + 1e-6) {
                 column.atHole = true;
+                break;
+            }
+        }
+        for (const AltiumSeatingHole& hole : holes) {
+            if (holeAxisDistance(column.centroid, hole) <= hole.radius + column.radius
+                + legAxisNoiseTolerance + 1e-6) {
+                column.overlapsHole = true;
                 break;
             }
         }
@@ -814,12 +820,17 @@ AltiumSeatingResult AltiumStepSeating::computeSeat(const std::vector<AltiumStepP
                 }
             }
             // 例外按“柱”分级，不按碎片：
-            //  · 柱有实心截面：只有延伸 ≥ 板厚才是真正穿过板的柱子（长脚、错位脚、
-            //    过盈宽刃脚 PJ-313 1.23mm 刀穿 Ø0.8 孔），悬在板背侧不限制下降。延伸
-            //    不足板厚的实心截面不可能是穿过整块板的柱子，而是本体的一段——RJ45
-            //    屏蔽卡扣 11 顶点延伸 0.40mm、IDC 开关凸缘 16 顶点延伸 0.51mm、DIP
-            //    凸缘 0.23mm、球头 0.40mm——触板停住，坐面落在该柱最低的切片（下降
-            //    先碰到它的下缘）：0430450400 凸缘跨 −3.94…−3.43 → −3.94＝155mil，
+            //  · 柱有实心截面：悬垂的唯一通行证是“冲着孔”——圆（柱轴+柱半径）与
+            //    某孔空腔相交（overlapsHole），且要么延伸 ≥ 板厚（真柱子：PJ-313
+            //    1.23mm 刀穿 Ø0.8 孔、CAP-TH 脚尖离轴 0.70 但截面盖到 Ø1.0 孔口），
+            //    要么轴已在孔空腔内（浅柱：HR911130A 锁脚延伸 1.50 在 Ø3.2 安装孔
+            //    里、TYPE-C 尾腿、31-M-31 耳片）。不对孔的实心柱是本体特征贴着脚——
+            //    RK09 开关脚的支撑耳 (±5.05,±1.12) 延伸 2.95mm、截面圆离槽腔边界
+            //    0.25mm——它必须停住下降（坐面 −7.500＝295.3mil，用户目视 295）。
+            //    延伸不足板厚又不对孔的是本体的一段——RJ45 屏蔽卡扣 11 顶点延伸
+            //    0.40mm、IDC 开关凸缘 16 顶点延伸 0.51mm、DIP 凸缘 0.23mm、球头
+            //    0.40mm——触板停住，坐面落在该柱最低的切片（下降先碰到它的下缘）：
+            //    0430450400 凸缘跨 −3.94…−3.43 → −3.94＝155mil，
             //    HR851178A 卡扣柱最低切片 −6.825 → 269mil（用户目视 260–270）。
             //  · 柱没有实心截面（整根都是点/弦的稀疏采样残片）且贴上某根脚（EC11
             //    安装爪、RK09 张开的脚尖、CKMTW 卡爪，张脚容差内）→ 有竖向延伸或已
@@ -833,7 +844,15 @@ AltiumSeatingResult AltiumStepSeating::computeSeat(const std::vector<AltiumStepP
             bool thinBelowPlane = false;
             if (!fits && centerPasses && slice.first < 0.0 && column != nullptr) {
                 if (column->solid) {
-                    thinBelowPlane = column->maxZ - column->minZ >= boardThicknessMm || column->atHole;
+                    // 实心柱悬垂的通行证只有一张：冲着某个孔。深柱（延伸 ≥ 板厚）
+                    // 要圆（轴+半径）与孔空腔相交——CAP-TH 脚尖柱离轴 0.70、自身
+                    // 半径使截面盖到 Ø1.0 孔口，overlapsHole 成立照旧悬垂；RK09
+                    // 支撑耳 (±5.05,±1.12) 延伸 2.95 却离槽腔边界 1.30 > 1.05，
+                    // 耳朵不是脚、必须停住（坐面 −7.500＝295.3mil，用户目视 295）。
+                    // 浅柱（延伸 < 板厚）凭 atHole 放行——HR911130A 锁脚延伸 1.50
+                    // 但轴在 Ø3.2 安装孔空腔内，TYPE-C 尾腿、31-M-31 耳片同理。
+                    const bool deep = column->maxZ - column->minZ >= boardThicknessMm;
+                    thinBelowPlane = (deep || column->atHole) && column->overlapsHole;
                 } else {
                     // 非实心柱：有竖向延伸、已穿出板背、或离任何孔超过卡扣容差的，
                     // 是悬垂残片；单层、留在板厚内、贴着孔边的是咬在孔周的搭爪。
@@ -873,10 +892,11 @@ AltiumSeatingResult AltiumStepSeating::computeSeat(const std::vector<AltiumStepP
                         slice.first, component.second.size(), componentCentroid.x(), componentCentroid.y(),
                         axisDist, fits ? "pass" : (thinBelowPlane ? "ignore" : "fail"));
                 if (column != nullptr) {
-                    fprintf(stderr, " col(colc=(%.2f,%.2f) ext=%.2f z=%.2f..%.2f solid=%d onLeg=%d atHole=%d)",
+                    fprintf(stderr, " col(colc=(%.2f,%.2f) ext=%.2f z=%.2f..%.2f solid=%d onLeg=%d atHole=%d ovlp=%d)",
                             column->centroid.x(), column->centroid.y(), column->maxZ - column->minZ,
                             column->minZ, column->maxZ,
-                            column->solid ? 1 : 0, column->onLeg ? 1 : 0, column->atHole ? 1 : 0);
+                            column->solid ? 1 : 0, column->onLeg ? 1 : 0, column->atHole ? 1 : 0,
+                            column->overlapsHole ? 1 : 0);
                 }
                 fprintf(stderr, "\n");
             }
