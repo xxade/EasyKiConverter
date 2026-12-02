@@ -200,16 +200,6 @@ std::vector<QPointF> AltiumStepSeating::convexHull(const std::vector<QPointF>& p
 constexpr double boardThicknessMm = 1.6;
 
 /**
- * @brief 卡扣判定容差（毫米）：单层碎片离最近孔轴不超过这个距离才算咬在孔周的
- *        搭爪（触板停住），更远则是稀疏 BREP 本体底面的角点（悬垂、不限制下降）。
- * @details 取值由实测两端定出：G5V-2 角部卡扣 1.60mm（必须停住，否则本体沉板），
- *          PJ-316A 本体底角 10.60mm、SIM-011B 9.92mm（必须放行，否则元件悬空
- *          0.4mm 不贴板）。2.5mm 让两端各自留在正确一侧，且量级上就是“孔周一个
- *          封装特征的尺度”——卡扣总在孔边上，因为它要咬住板面而不是悬在实体里。
- */
-constexpr double latchAxisTolerance = 2.5;
-
-/**
  * @brief 退化弦截面的最小半长（毫米）。
  * @details 两点弦作为圆截面的直径采样，同时给出轴心（中点）与宽度（半长）。半长
  *          趋零时宽度信息消失——容差退化成整个孔空腔，本体上任意一个孤立顶点都能
@@ -217,6 +207,27 @@ constexpr double latchAxisTolerance = 2.5;
  *          0.15…0.60mm；0.05 只排除重合顶点的退化对，不切断任何真脚。
  */
 constexpr double chordMinHalfLength = 0.05;
+
+/**
+ * @brief 碎片归属脚柱的张脚容差（毫米）：碎片质心到脚轴距离不超过脚半径 + 此值
+ *        时把它算成那根脚的一部分。
+ * @details collectLegs 的聚组容差（半径和 + 0.35）把同一根垂直脚的切片拢在一起；
+ *          判断“这块碎片是不是某根脚的组成部分”时要留出脚张开的量——电位器
+ *          RK09 的开关脚插进安装孔后向外撇 1.45mm（实测脚轴 (±5.05,0)、脚尖碎片
+ *          (±5.05,±1.45)），RJ45 的变压器卡舌也偏离名义轴 1 mm 级。张开的脚尖
+ *          仍是脚：它悬在板背面侧，不与板上表面接触。2mm 把 RK09 的 1.45mm 张脚
+ *          收进来，同时把 XKB 本体壳角（离任何脚轴 2.08mm）留在外面。
+ */
+constexpr double legSplayTolerance = 2.0;
+
+/**
+ * @brief 最小有意义的对位平移（毫米）。
+ * @details 择优到“平均残差更小”一级时，会出现 0.001…0.03mm 的平移——它们只是
+ *          网格噪声在中位数上的残留（Altium 的坐标栅格是 10mil=0.254mm，肉眼
+ *          不可分辨），却会让每个均匀库的放置都被记一次“移动”。低于此值的
+ *          候选根本不进入择优，δ=0 自然胜出。
+ */
+constexpr double microDeltaMm = 0.05;
 
 /**
  * @brief 判定凸包平移到孔中心（质心对齐孔轴）后能否装进孔形状——“若脚图案与
@@ -566,18 +577,29 @@ AltiumSeatingResult AltiumStepSeating::computeSeat(const std::vector<AltiumStepP
     // 碎片（耳片角点、脚尖点）单独判定。切片内按 XY 连通分量分组。
     const auto slices = sliceComponents(points, channelThreshold(holes));
 
+    // 脚柱识别（与 XY 自动对位同一判据，含稀疏网格的直径采样弦）：板面之下的
+    // 碎片只有落在某根脚轴上（±张脚容差）才可能是“悬在板下的脚”，其余窄碎片是
+    // 本体底面的采样残片。
+    double maxHoleRadius = 0.0;
+    double largestHoleCavityArea = 0.0;
+    for (const AltiumSeatingHole& hole : holes) {
+        maxHoleRadius = std::max(maxHoleRadius, hole.radius);
+        largestHoleCavityArea = std::max(largestHoleCavityArea, M_PI * hole.radius * hole.radius);
+    }
+    const std::vector<Leg> legs = collectLegs(slices, maxHoleRadius, true, false);
+
     // 板面之下“居中可穿孔”窄碎片的垂直柱（与 collectLegs 同一聚组容差：质心距 ≤
     // 两半径和 + 0.35mm）。柱有竖向延伸（minZ < maxZ，跨多个切片）说明它是一根
     // 柱状脚/爪——脚图案与孔图案错位时它整根悬在板背面侧，不限制坐面（EC11 安装
-    // 爪 −2.77…−1.10、壳体爪 −1.40…−1.10）。柱只有一个切片（G5V-2 角部卡扣只有
-    // z=−0.40 一层）说明它是本体的一条水平棱边/台阶：本体的一部分，在其平面触板
-    // 停住，否则本体沉入板下。
+    // 爪 −2.77…−1.10）。柱只有一个切片且没穿出板背（minZ ≥ −板厚）说明它是咬在
+    // 孔周板面上的搭爪/本体水平台阶，在其平面触板停住（G5V-2 角部卡扣只有
+    // z=−0.40 一层，放行就让本体沉进板下）。
     struct narrowColumn {
         QPointF centroid;
         double radius = 0.0;
         double minZ = 0.0;
         double maxZ = 0.0;
-        double axisDist = 0.0;  ///< 质心到最近孔轴的距离（聚柱完成后算）。
+        bool onLeg = false;  ///< 柱轴是否落在某根识别出的脚上（含 ±2mm 张脚容差）。
     };
     std::vector<narrowColumn> narrowColumns;
     for (const auto& slice : slices) {
@@ -609,7 +631,7 @@ AltiumSeatingResult AltiumStepSeating::computeSeat(const std::vector<AltiumStepP
                 }
             }
             if (match == nullptr) {
-                narrowColumns.push_back({centroid, radius, slice.first, slice.first, 0.0});
+                narrowColumns.push_back({centroid, radius, slice.first, slice.first, false});
             } else {
                 match->minZ = std::min(match->minZ, slice.first);
                 match->maxZ = std::max(match->maxZ, slice.first);
@@ -617,26 +639,39 @@ AltiumSeatingResult AltiumStepSeating::computeSeat(const std::vector<AltiumStepP
         }
     }
     for (narrowColumn& column : narrowColumns) {
-        double axisDist = std::numeric_limits<double>::max();
-        for (const AltiumSeatingHole& hole : holes) {
-            axisDist = std::min(axisDist, distance(column.centroid, hole.center));
+        for (const Leg& leg : legs) {
+            if (distance(column.centroid, leg.centroid)
+                <= column.radius + leg.hullRadius + legSplayTolerance) {
+                column.onLeg = true;
+                break;
+            }
         }
-        column.axisDist = axisDist;
     }
 
     // 下降首触（刚体孔通行判定）：元件沿 Z 下降到板面，切片能通过当且仅当
     // 其每个 XY 连通分量的凸包按原始坐标落在某个孔的空腔内——脚与孔按同一
     // origin authored（XY 放置把网格中心对齐封装原点），脚轴线落在孔轴上；
     // 不在孔空腔内的分量（本体底缘环、宽凸缘、偏轴耳片、跨孔长条）与板面
-    // 碰撞——该切片触板，坐面即其 Z，再往下坐没有意义。例外：凸包平移到孔
-    // 中心后能装进孔空腔、且所在柱已穿出板背的碎片（脚图案与孔图案对齐即可
-    // 穿孔的细脚/脚尖点）位于板面之下（Z<0，板背面侧）时不构成板面碰撞、
-    // 不限制下降——它们悬在板下；装不进孔的碎片（leg extension 凸缘、宽弦）
-    // 与未穿出板背的窄碎片在其平面触板停住。
+    // 碰撞——该切片触板，坐面即其 Z，再往下坐没有意义。
+    //
+    // 板面之下（Z<0）窄碎片的两类例外：
+    //  · 属于某根脚（柱轴在张脚容差内）的碎片：柱有竖向延伸，或其最低切片已穿出
+    //    板的下表面（Z < −板厚）时整根悬在板背面侧，不限制下降（EC11 安装爪
+    //    −2.77…−1.10、RK09 张开的开关脚尖 −7.30）。单层又留在板厚以内的不是柱子，
+    //    是咬在孔周的搭爪（G5V-2 角部卡扣只有 z=−0.40 一层）——触板停住，否则
+    //    本体沉入板下。
+    //  · 不属于任何脚的碎片：稀疏 BREP 的本体底面被切成一串“居中也能装进孔”的
+    //    小弦，逐个放行就等于让整块底板穿过去。把它们在同一切片内合起来看：联合
+    //    凸包面积超过最大孔的空腔面积时，这一层根本没有孔能装下它——本体底缘触板
+    //    （XKB 壳体角在 z=−2.50 铺开 6×14mm、0430450400 底缘在 −3.94 铺开 10×8.5mm、
+    //    G5V-2 卡扣四点铺开 20×9.8mm）。只有零星一两点的采样（PJ-316A 本体角
+    //    两个单点、SIM-011B 一条两点弦，联合面积为 0）继续放行——本体真正的支承面
+    //    由更浅处的稠密切片给出，把它们当碰撞会让元件悬空不贴板。
     for (const auto& slice : slices) {
         const std::map<std::size_t, std::vector<QPointF>>& components = slice.second;
 
         bool passes = true;
+        std::vector<QPointF> bodySliverVertices;  // 本切片内不属于任何脚的窄碎片。
         for (const auto& component : components) {
             bool fits = false;
             for (const AltiumSeatingHole& hole : holes) {
@@ -646,11 +681,6 @@ AltiumSeatingResult AltiumStepSeating::computeSeat(const std::vector<AltiumStepP
                 }
             }
 
-            // 板面之下薄片的忽略判定：碎片必须居中可穿孔（脚图案与孔图案对齐
-            // 即可穿孔的细脚/脚尖/弦碎片）且其垂直柱已穿出板背——悬在板背面侧，
-            // 不触板面、不限制下降。宽碎片（leg extension 凸缘、安装耳片的宽弦、
-            // 球头）本来就装不进孔，一律板面碰撞；整柱都在板厚以内的窄碎片不可
-            // 能穿过整块板，同样是碰撞。
             const std::vector<QPointF> hull = convexHull(component.second);
             bool centerPasses = false;
             for (const AltiumSeatingHole& hole : holes) {
@@ -659,49 +689,76 @@ AltiumSeatingResult AltiumStepSeating::computeSeat(const std::vector<AltiumStepP
                     break;
                 }
             }
-            double columnMinZ = 0.0;
-            double columnExtent = 0.0;
-            double columnAxisDist = 0.0;
-            if (centerPasses) {
-                // 柱归属按 collectLegs 同一容差判定；碎片已是窄碎片（上面的
-                // centerPasses），不会被误并进别的柱。
-                double centroidRadius = 0.0;
-                const QPointF componentCentroid = hullCentroid(hull);
+            const double centroidRadius = [&]() {
+                const QPointF c = hullCentroid(hull);
+                double r = 0.0;
                 for (const QPointF& vertex : hull) {
-                    centroidRadius = std::max(centroidRadius, distance(vertex, componentCentroid));
+                    r = std::max(r, distance(vertex, c));
                 }
-                for (const narrowColumn& column : narrowColumns) {
-                    if (distance(componentCentroid, column.centroid)
-                        <= centroidRadius + column.radius + 0.35) {
-                        columnExtent = column.maxZ - column.minZ;
-                        columnMinZ = column.minZ;
-                        columnAxisDist = column.axisDist;
+                return r;
+            }();
+            const QPointF componentCentroid = hullCentroid(hull);
+            const narrowColumn* column = nullptr;
+            if (centerPasses) {
+                for (const narrowColumn& candidate : narrowColumns) {
+                    if (distance(componentCentroid, candidate.centroid)
+                        <= centroidRadius + candidate.radius + 0.35) {
+                        column = &candidate;
                         break;
                     }
                 }
             }
-            // 单层碎片留在板厚以内时只有贴着孔边（离任何孔轴 ≤ 卡扣容差）才是卡扣：
-            // G5V-2 角部卡扣离孔轴 1.60mm，是咬在孔周板面上的搭爪，必须停住下降
-            // （否则本体沉入板下）。PJ-316A/SIM-011B 的同类碎片离任何孔 10mm 以上，
-            // 是稀疏 BREP 本体底面的角点（一个顶点一层切片），本体真正的支承面由
-            // 更浅处的稠密切片给出——把它们当碰撞会让元件悬空 0.4mm 不贴板。
-            const bool thinBelowPlane = !fits && centerPasses && slice.first < 0.0
-                && (columnExtent > 0.0 || columnMinZ < -boardThicknessMm
-                    || columnAxisDist > latchAxisTolerance);
+            // 宽碎片（leg extension 凸缘、球头、耳片宽弦）装不进任何孔，一律碰撞；
+            // 板面之上的碎片同样一律碰撞（板的下表面以上才有“触板”一说）。
+            bool thinBelowPlane = false;
+            if (!fits && centerPasses && slice.first < 0.0 && column != nullptr) {
+                if (column->onLeg) {
+                    thinBelowPlane = column->maxZ > column->minZ || column->minZ < -boardThicknessMm;
+                } else {
+                    bodySliverVertices.insert(bodySliverVertices.end(), component.second.begin(),
+                                              component.second.end());
+                    thinBelowPlane = true;  // 暂按放行，切片末由联合判据否决。
+                }
+            }
 
             if (passabilityDebug) {
-                const QPointF centroid = hullCentroid(hull);
                 double axisDist = std::numeric_limits<double>::max();
                 for (const AltiumSeatingHole& hole : holes) {
-                    axisDist = std::min(axisDist, distance(centroid, hole.center));
+                    axisDist = std::min(axisDist, distance(componentCentroid, hole.center));
                 }
                 fprintf(stderr, "[slice] z=%.3f comp n=%zu cx=%.2f cy=%.2f axisDist=%.2f %s\n",
-                        slice.first, component.second.size(), centroid.x(), centroid.y(), axisDist,
-                        fits ? "pass" : (thinBelowPlane ? "ignore" : "fail"));
+                        slice.first, component.second.size(), componentCentroid.x(), componentCentroid.y(),
+                        axisDist, fits ? "pass" : (thinBelowPlane ? "ignore" : "fail"));
             }
             if (!fits && !thinBelowPlane) {
                 passes = false;
                 break;
+            }
+        }
+        // 联合判据：非脚窄碎片合起来的足迹明显超过（>3×）任何孔的空腔 → 这一层
+        // 是本体底缘。两个限定：
+        //  · 深度只在可能栖身本体的范围（板面以下两倍板厚以内）生效：RK09 张开
+        //    的开关脚尖在 −10.5mm、CKMTW 的屏蔽卡爪在 −2.12（联合足迹 14.5，但对
+        //    最大 Ø4.5 孔只占 1.8 倍）——那是坐好后悬在板背面的脚端，不是承力面；
+        //    XKB 壳体角在 −2.50、足迹是最大孔的 4.9 倍，才是底缘。
+        //  · 倍数要显著（>3×），稀疏采样的边角合起来略大于一个孔时不足以定论
+        //    （PJ-316A 两个单点、SIM-011B 一条弦，联合面积为 0，继续放行）。
+        if (passes && !bodySliverVertices.empty() && slice.first >= -2.0 * boardThicknessMm
+            && largestHoleCavityArea > 0.0) {
+            const std::vector<QPointF> unionHull = convexHull(bodySliverVertices);
+            double area = 0.0;
+            for (std::size_t i = 0; i < unionHull.size(); ++i) {
+                area += unionHull[i].x() * unionHull[(i + 1) % unionHull.size()].y()
+                    - unionHull[i].y() * unionHull[(i + 1) % unionHull.size()].x();
+            }
+            area = std::abs(area) / 2.0;
+            if (area > 3.0 * largestHoleCavityArea) {
+                passes = false;
+                if (passabilityDebug) {
+                    fprintf(stderr, "[slice] z=%.3f body sliver aggregate area=%.2f > %.1fx hole cavity "
+                            "%.2f -> fail\n",
+                            slice.first, area, 3.0, largestHoleCavityArea);
+                }
             }
         }
         if (!passes) {
@@ -798,6 +855,35 @@ AltiumXYAlign alignLegsToHoles(const std::vector<Leg>& legs, const std::vector<A
         }
         return matched;
     };
+    // 平移质量：匹配对数、其中“轴心真重合”（残差 ≤ 网格抖动容差）的对数、平均残差。
+    // 对数相同的情况下轴心贴合度决定放置对不对——TYPE-C-24P 实测：δ.y=−3.203 匹配
+    // 16 对但 14 根脚挂在 0.242mm 残差上（针贴着孔壁），δ.y=−3.438 匹配 15 对而
+    // 平均残差 0.050（针在孔中心）——多一对偶然贴合不如少一对但全部对中。
+    struct matchQuality {
+        std::size_t pairs = 0;
+        std::size_t tight = 0;   // 残差 ≤ centroidNoiseTolerance 的对（轴心重合）。
+        double meanResidual = 0.0;
+    };
+    const auto quality = [&](const QPointF& delta) {
+        matchQuality q;
+        double sum = 0.0;
+        const std::vector<int> owners = matchLegs(delta);
+        for (std::size_t hole = 0; hole < owners.size(); ++hole) {
+            const int owner = owners[hole];
+            if (owner == -1) {
+                continue;
+            }
+            const double residual = distance(legs[static_cast<std::size_t>(owner)].centroid + delta,
+                                             holes[hole].center);
+            ++q.pairs;
+            sum += residual;
+            if (residual <= centroidNoiseTolerance + 1e-9) {
+                ++q.tight;
+            }
+        }
+        q.meanResidual = q.pairs > 0 ? sum / static_cast<double>(q.pairs) : 0.0;
+        return q;
+    };
 
     // 候选平移：δ=0（当前放置——已对齐的均匀库同覆盖取最小 |δ|，零位移胜出）
     // + 每对“孔 − 脚质心”（脚中心落在孔中心的必要平移；若存在完全对齐方案，
@@ -808,6 +894,9 @@ AltiumXYAlign alignLegsToHoles(const std::vector<Leg>& legs, const std::vector<A
     std::vector<QPointF> candidates;
     candidates.reserve(legs.size() * holes.size() + 2);
     const auto addCandidate = [&](const QPointF& candidate) {
+        if (std::hypot(candidate.x(), candidate.y()) < microDeltaMm) {
+            return;  // 网格噪声级别的“改善”不值得移动（δ=0 已在候选集中）。
+        }
         for (const QPointF& existing : candidates) {
             if (distance(candidate, existing) < 1e-6) {
                 return;
@@ -843,36 +932,82 @@ AltiumXYAlign alignLegsToHoles(const std::vector<Leg>& legs, const std::vector<A
         }
     }
 
-    const std::size_t baseCoverage = coverage(QPointF(0.0, 0.0));
+    // 候选平移择优：只考虑“匹配对数不少於最大值−1”的候选（一对的余地留给偶然贴合），
+    // 在其中先比轴心真重合的对数 tight（残差 ≤ 网格抖动容差），再比对数，再比平均
+    // 残差，最后比 |δ|。TYPE-C-24P 实测：δ.y=−3.203 匹配 16 对但 14 根脚挂 0.242mm
+    // 残差（针贴孔壁），δ.y=−3.438 匹配 15 对而平均残差 0.050（针在孔中心）——一对
+    // 偶然贴合不值 0.19mm 的整体错位。tight 只在“差一对以内”的范围内比较：整套图案
+    // 均匀偏 0.24mm 时 18 对全松，此时只对中 3 根的平移没有资格胜出。
+    const matchQuality base = quality(QPointF(0.0, 0.0));
+    std::size_t maxPairs = base.pairs;
+    for (const QPointF& candidate : candidates) {
+        maxPairs = std::max(maxPairs, quality(candidate).pairs);
+    }
     QPointF delta;
-    std::size_t bestCoverage = baseCoverage;
+    matchQuality best = base;
     double bestNorm = 0.0;
     for (const QPointF& candidate : candidates) {
+        const matchQuality q = quality(candidate);
+        if (q.pairs + 1 < maxPairs) {
+            continue;  // 落后超过一对：不参与比较。
+        }
         const double norm = std::hypot(candidate.x(), candidate.y());
-        const std::size_t candidateCoverage = coverage(candidate);
-        if (candidateCoverage > bestCoverage || (candidateCoverage == bestCoverage && norm < bestNorm)) {
-            bestCoverage = candidateCoverage;
+        bool wins = false;
+        if (q.pairs > best.pairs) {
+            wins = true;  // 覆盖更多，直接胜出。
+        } else if (q.pairs == best.pairs) {
+            if (q.tight != best.tight) {
+                wins = q.tight > best.tight;
+            } else if (std::abs(q.meanResidual - best.meanResidual) > 1e-9) {
+                wins = q.meanResidual < best.meanResidual;
+            } else {
+                wins = norm < bestNorm - 1e-9;
+            }
+        } else {
+            // 少一对（合格线只放宽一对）：只有“对中数多出整幅图案四分之一”才拿覆盖率
+            // 换贴合度——TYPE-C-24P 的 2→13（16 对的图案）是真错位被纠正；只多对中
+            // 一两根却丢一整对平移的（HR851178A 式），是拿整体图案换局部巧合。
+            wins = q.tight >= best.tight + (maxPairs + 3) / 4;
+        }
+        if (wins) {
+            best = q;
             bestNorm = norm;
             delta = candidate;
         }
     }
+    const std::size_t bestCoverage = best.pairs;
+    const std::size_t baseCoverage = base.pairs;
+    align.bestPairs = best.pairs;
+    align.bestTight = best.tight;
 
-    if (bestCoverage > baseCoverage) {
-        // 只有把多数“较小图案”落进对方图案的平移才是整体 authoring 错位：脚↔孔
-        // 图案整体平移时，两个图案里较小的那个必须多数重合。覆盖数 = 匹配对数
-        // （每孔独占一脚，两数相同）。按脚数取多数会把“脚远多于孔”的元件永远
-        // 卡死——RK09（11 脚 5 孔：电位器 3 信号脚 + 开关脚 + 安装耳，孔图案只有
-        // 5 个）最佳平移把 3 脚塞进 3 孔、5 孔里只剩 2 个安装孔无脚，这是确凿的
-        // 错位却达不到 ⌈11/2⌉=6 的门槛；同理 0430450400（12 脚 5 孔）、HR851178A
-        // （34 脚 18 孔：18 个信号/变压器脚 + 安装腿，8 孔全被 15 脚占住）。
-        // 按 min(脚, 孔) 取多数则两边图案都得真的对上：孔少时看孔有没有被填满，
-        // 脚少时看脚有没有被填满（2 脚 10 孔的元件仍需 2 脚全进，靠下面的 ≥2
-        // 下限与 ⌈min/2⌉ 保证）。至少 2 对——单根脚（宽板/耳片质心碰巧落在孔上）
-        // 不足以移动放置。全部脚落进孔（≥2 根）是确凿的图案重合，不受 8mm 上限
-        // 约束——EC11 的脚↔孔 authoring 错位本身就有 9.7mm；上限只约束部分覆盖
-        // 的平移（远超 8mm 的部分重合视为数据异常，不动）。
+    // 移动必须同时满足两条：① 比当前放置确有改善（覆盖更多，或同覆盖下轴心贴合
+    // 更好）；② 通过图案匹配门。门只在 ① 成立时评估过一次——而择优现在允许“同覆盖
+    // 更贴合”的平移（TYPE-C-24P 式），漏掉 ② 就会把单脚巧合落孔的元件挪走：
+    // MICRO-USB（1 脚 2 孔）为把一根脚贴得更准走了 3.5mm、KF301-2P（1 脚 2 孔）
+    // 挪 5.0mm、DIP-6（2 脚 6 孔）挪 2.54mm，全都没有填满孔图案。
+    const bool improvesVsBase =
+        best.pairs > base.pairs
+        || (best.pairs == base.pairs && best.tight > base.tight)
+        || (best.pairs == base.pairs && best.tight == base.tight
+            && best.meanResidual < base.meanResidual - 1e-9);
+    if (!improvesVsBase) {
+        delta = QPointF(0.0, 0.0);
+    } else {
+        // 只有把多数“较小图案”落进对方图案、并且孔图案过半被填满的平移才是整体
+        // authoring 错位。两个条件各挡一类误判：
+        //  · 按脚数取多数会把“脚远多于孔”的元件永远卡死——RK09（11 脚 5 孔：电位器
+        //    3 信号脚 + 开关脚 + 安装耳）最佳平移把 3 脚塞进 3 孔、5 孔只剩 2 个
+        //    安装孔无脚，这是确凿错位却达不到 ⌈11/2⌉=6；同理 0430450400、HR851178A。
+        //  · 只看脚图案会把“脚是孔图案的子集”误对齐——RJ45 R-RJ45R08P（4 脚 10 孔：
+        //    8 个信号孔分两排 + 2 个安装孔）模型只采到一排 4 针，把它们整排套进
+        //    下排孔（4/4 脚、4/10 孔）看似完美，实际把元件从两排孔的正中间挪开
+        //    0.435mm，上排 4 孔全空。孔过半（≥⌈holes/2⌉）要求填的是真图案。
+        // 至少 2 对——单根脚（宽板/耳片质心碰巧落在孔上）不足以移动放置。全部脚
+        // 落进孔（≥2 根）是确凿的图案重合，不受 8mm 上限约束——EC11 的脚↔孔
+        // authoring 错位本身就有 9.7mm；上限只约束部分覆盖的平移。
         const std::size_t smallerPattern = std::min(legs.size(), holes.size());
-        const std::size_t required = std::max<std::size_t>(2, (smallerPattern + 1) / 2);
+        const std::size_t required = std::max<std::size_t>({2, (smallerPattern + 1) / 2,
+                                                            (holes.size() + 1) / 2});
         const bool fullLegs = bestCoverage == legs.size() && legs.size() >= 2;
         if (bestNorm > 8.0 && !fullLegs) {
             delta = QPointF(0.0, 0.0);
@@ -987,15 +1122,24 @@ AltiumXYAlign AltiumStepSeating::computeXYDelta(const std::vector<AltiumStepPoin
     // 把已验收的放置推回原位。
     AltiumXYAlign solid = alignLegsToHoles(collectLegs(slices, maxHoleRadius, false, false), holes);
     AltiumXYAlign chord = alignLegsToHoles(collectLegs(slices, maxHoleRadius, true, false), holes);
-    const auto complete = [](const AltiumXYAlign& a) { return a.legsTotal > 0 && a.legsPlaced == a.legsTotal; };
+    // 择优序：① 本轮认出的脚有没有全部落进孔（自证完整，按候选质量而非门后结果——
+    // 被门打回的那轮不代表没认出图案，RJ45 R-RJ45R08P 的实心轮 4/4 全进却被孔数门
+    // 拒回 δ=0，若按门后覆盖比较，弦轮 6/32 会“显得更好”而绕过门）；② 候选匹配对数；
+    // ③ 轴心真重合的对数；④ 平移更小；⑤ 脚柱数（诊断更实）。全平取实心轮。
+    const auto complete = [](const AltiumXYAlign& a) {
+        return a.legsTotal > 0 && a.bestPairs == a.legsTotal;
+    };
     const auto better = [&](const AltiumXYAlign& a, const AltiumXYAlign& b) {
         const bool ca = complete(a);
         const bool cb = complete(b);
         if (ca != cb) {
             return ca;
         }
-        if (a.legsPlaced != b.legsPlaced) {
-            return a.legsPlaced > b.legsPlaced;
+        if (a.bestPairs != b.bestPairs) {
+            return a.bestPairs > b.bestPairs;
+        }
+        if (a.bestTight != b.bestTight) {
+            return a.bestTight > b.bestTight;
         }
         const double na = std::hypot(a.delta.x(), a.delta.y());
         const double nb = std::hypot(b.delta.x(), b.delta.y());

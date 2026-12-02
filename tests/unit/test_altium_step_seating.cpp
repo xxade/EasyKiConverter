@@ -897,9 +897,26 @@ private slots:
         QVERIFY(!align.warning.isEmpty());
     }
 
-    void testComputeXYDelta_twoLegsTenHolesStillNeedsBoth() {
-        // 反向不匹配：2 脚 10 孔（SMD 屏蔽罩式）。min(2,10)=2 → 门槛 max(2,1)=2，
-        // 两脚必须都落进孔才移动——单脚巧合落孔不动。
+    void testComputeXYDelta_equalCoverageMovementStillGated() {
+        // 1 脚 2 孔：脚已经在其中一个孔轴上（残差 0.05），平移到另一个孔能把残差
+        // 降到 0——覆盖没涨（还是 1 对），只是“更贴合”。这样的平移必须过图案门：
+        // 单脚填不满两孔图案，动它就是把元件从正确位置挪走（MICRO-USB 实测被
+        // 挪了 3.5mm、KF301-2P 5.0mm、DIP-6 2.54mm）。
+        std::vector<AltiumStepPoint> points;
+        appendLeg(points, 0.05, 0.0, 0.2, -4.0, -0.6);
+        appendLeg(points, 0.0, 0.0, 5.0, 0.0, 3.0, 32);
+        const auto holes = std::vector<AltiumSeatingHole>{circleHole(0.0, 0.0, 0.5), circleHole(3.5, 0.0, 0.5)};
+        const auto align = AltiumStepSeating::computeXYDelta(points, holes);
+        QVERIFY(!align.valid);
+        QVERIFY(qAbs(align.delta.x()) < 1e-6);
+        QVERIFY(qAbs(align.delta.y()) < 1e-6);
+        QVERIFY(!align.warning.isEmpty());
+    }
+
+    void testComputeXYDelta_twoLegsTenHolesNeedsHoleMajority() {
+        // 2 脚 10 孔（屏蔽罩/稀疏模型）：孔过半（≥⌈10/2⌉=5）不可能由 2 脚满足——
+        // 模型只采到图案的一小部分，任何平移都只是把两根脚凑到某两个孔上，不足以
+        // 认定脚↔孔图案整体错位。不动 + warning（R-RJ45R08P 误对齐同一机理）。
         std::vector<AltiumStepPoint> points;
         appendLeg(points, -0.4, 0.0, 0.2, -4.0, -0.6);
         appendLeg(points, 2.14, 0.0, 0.2, -4.0, -0.6);
@@ -909,22 +926,22 @@ private slots:
             holes.push_back(circleHole(-11.4 + 2.54 * i, 0.0, 0.5));
         }
         const auto align = AltiumStepSeating::computeXYDelta(points, holes);
-        QVERIFY(!align.valid);  // 8 个孔无脚。
-        QVERIFY(qAbs(align.delta.x() - (-0.84)) < 1e-6);  // 两脚各落一孔（间距 2.54 匹配），取最小 |δ|。
+        QVERIFY(!align.valid);
+        QVERIFY(qAbs(align.delta.x()) < 1e-6);
         QVERIFY(qAbs(align.delta.y()) < 1e-6);
-        QVERIFY(align.legsPlaced == 2);
+        QVERIFY(!align.warning.isEmpty());
     }
 
     void testComputeSeat_bodyCornerFarFromHoleIsNotLatch() {
-        // 与 singleSliceFragmentIsBodyEdgeNotLeg 同一几何，但碎片离任何孔 10mm 以上：
-        // 稀疏 BREP 本体底面的角点（PJ-316A/SIM-011B 实测 10.6/9.9mm），不是咬在孔周
-        // 的搭爪——悬垂、不限制下降，坐面落到本体真正的支承面（浅处稠密凸缘环）。
+        // 稀疏 BREP 本体底角的单顶点采样（PJ-316A 实测：z=−0.40 两个单点，离任何
+        // 孔 10.6/12.35mm）：既不是脚也没有宽度，联合凸包面积为 0 → 放行，坐面落到
+        // 本体真正的支承面（浅处稠密凸缘环）。把它们当碰撞会让元件悬空不贴板。
         std::vector<AltiumStepPoint> points;
         for (double z = -4.0; z <= -2.0; z += 0.1) {
             points.push_back({0.1, 0.0, z});   // 细脚杆（通过）
         }
-        points.push_back({9.4, 0.0, -1.0});    // 远离任何孔的单层本体角 → 忽略
-        points.push_back({9.6, 0.2, -1.0});
+        points.push_back({9.4, 0.0, -1.0});    // 远离任何孔的单顶点本体角 → 忽略
+        points.push_back({9.6, 0.2, -1.2});
         for (double z = -0.5; z <= -0.4; z += 0.1) {
             appendLeg(points, 0.0, 0.0, 0.8, z, z, 16);  // 本体支承环（更浅）
         }
@@ -1056,6 +1073,23 @@ private slots:
         QVERIFY(qAbs(align.delta.x()) < 1e-6);
         QVERIFY(qAbs(align.delta.y()) < 1e-6);
         QVERIFY(!align.warning.isEmpty());  // 两个孔没有脚——如实告警。
+    }
+
+    void testComputeSeat_bodyCornerAggregateCoveringBoardCollides() {
+        // 同一层上若干非脚窄碎片合起来铺满本体底缘（XKB 实测：z=−2.50 六个角点铺开
+        // 6×14mm，离任何孔 3mm 以上）：单个碎片“居中装得进孔”是稀疏采样的假象，
+        // 联合足迹超过任何孔的空腔 → 本体底缘触板，坐面停在这一层。
+        std::vector<AltiumStepPoint> points;
+        appendLeg(points, 0.0, 0.0, 0.2, -4.0, -0.6);   // 细脚（穿过孔）
+        for (const double y : {-7.0, 0.0, 7.0}) {       // 本体底缘角点（同一层）
+            points.push_back({-4.0, y, -2.5});
+            points.push_back({4.0, y, -2.5});
+        }
+        appendLeg(points, 0.0, 0.0, 5.0, 0.0, 3.0, 32);
+        const auto holes = std::vector<AltiumSeatingHole>{circleHole(0.0, 0.0, 0.5)};
+        const auto result = AltiumStepSeating::computeSeat(points, holes);
+        QVERIFY(result.valid);
+        QVERIFY(qAbs(result.seat - (-2.5)) < 1e-6);
     }
 
     void testComputeSeat_denseCloud() {
