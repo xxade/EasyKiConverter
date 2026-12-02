@@ -246,19 +246,30 @@ AltiumPcbComponent ExporterAltiumFootprint::convertFootprint(const IR::Footprint
         AltiumFootprintGeometryNormalizer::computeBounds(component, false);
     const double centerRawX = placeBounds.valid ? (placeBounds.minX + placeBounds.maxX) / 2.0 : 0.0;
     const double centerRawY = placeBounds.valid ? (placeBounds.minY + placeBounds.maxY) / 2.0 : 0.0;
-    // 焊盘包围盒中心（毫米，画布坐标）：3D 模型应对齐到焊盘中心而非图元整体中心。
+    // 焊盘铜面 AABB 中心（毫米，画布坐标）：3D 模型应对齐到铜面中心而非位置点
+    // 中心——不对称封装（TO-252：5.71mm tab 盘 vs 2.41mm 引脚盘）两者差 0.84mm。
     double padMinX = 0.0, padMaxX = 0.0, padMinY = 0.0, padMaxY = 0.0;
     bool padsValid = false;
     for (const IR::FootprintPadIR& pad : data.pads) {
+        const double halfW = pad.size.width() / 2.0;
+        const double halfH = pad.size.height() / 2.0;
+        const double rad = pad.rotation * M_PI / 180.0;
+        const double ac = std::abs(std::cos(rad));
+        const double as = std::abs(std::sin(rad));
+        const double ex = ac * halfW + as * halfH;  // 旋转矩形 AABB 半宽。
+        const double ey = as * halfW + ac * halfH;
+        const double x0 = pad.position.x() - ex;
+        const double x1 = pad.position.x() + ex;
+        const double y0 = pad.position.y() - ey;
+        const double y1 = pad.position.y() + ey;
         if (!padsValid) {
-            padMinX = padMaxX = pad.position.x();
-            padMinY = padMaxY = pad.position.y();
+            padMinX = x0; padMaxX = x1; padMinY = y0; padMaxY = y1;
             padsValid = true;
         } else {
-            padMinX = qMin(padMinX, pad.position.x());
-            padMaxX = qMax(padMaxX, pad.position.x());
-            padMinY = qMin(padMinY, pad.position.y());
-            padMaxY = qMax(padMaxY, pad.position.y());
+            padMinX = qMin(padMinX, x0);
+            padMaxX = qMax(padMaxX, x1);
+            padMinY = qMin(padMinY, y0);
+            padMaxY = qMax(padMaxY, y1);
         }
     }
     const double padCenterX = padsValid ? (padMinX + padMaxX) / 2.0 : 0.0;
