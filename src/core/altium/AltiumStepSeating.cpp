@@ -1175,58 +1175,81 @@ AltiumXYAlign alignLegsToHoles(const std::vector<Leg>& legs, const std::vector<A
     // 残差（针贴孔壁），δ.y=−3.438 匹配 15 对而平均残差 0.050（针在孔中心）——一对
     // 偶然贴合不值 0.19mm 的整体错位。tight 只在“差一对以内”的范围内比较：整套图案
     // 均匀偏 0.24mm 时 18 对全松，此时只对中 3 根的平移没有资格胜出。
-    const matchQuality base = quality(QPointF(0.0, 0.0));
-    std::size_t maxPairs = base.pairs;
-    for (const QPointF& candidate : candidates) {
-        maxPairs = std::max(maxPairs, quality(candidate).pairs);
-    }
-    QPointF delta;
-    matchQuality best = base;
-    double bestNorm = 0.0;
-    for (const QPointF& candidate : candidates) {
-        const matchQuality q = quality(candidate);
-        if (q.pairs + 1 < maxPairs) {
-            continue;  // 落后超过一对：不参与比较。
+    // 全局择优（与候选的加入顺序无关）：给每个候选算质量后按对数分两组——
+    // maxPairs 组与 maxPairs−1 组。组内先比轴心真重合对数 tight，再比轴向残差、
+    // 孔心残差、归一化残差，最后 |δ|；组间用四分之一规则决定是否拿一对覆盖率
+    // 换贴合度。此前的单趟顺序比较有个结构性缺陷：中位数候选总是最后加入，
+    // 带着 maxPairs 无条件走“对数更多”分支压过先前组里的贴合最优解——
+    // HR851178A 实测：“孔−脚”候选 (0.275,4.380) 把 12 根脚踩在孔轴上（残差
+    // 0.005mm），只比中位数候选 (0.020,4.101) 少一对（14 对 vs 15 对，差的
+    // 一枚安装卡扣以 0.008mm 擦过 Ø1.04 孔），顺序比较选了 15 对那个，十根
+    // 信号针集体偏 0.38mm（15mil）——孔够大，视觉“进了孔”，但不在中心。
+    struct scoredCandidate {
+        QPointF delta;
+        matchQuality qualityValue;
+        double norm = 0.0;
+    };
+    auto betterInGroup = [](const scoredCandidate& a, const scoredCandidate& b) {
+        if (a.qualityValue.tight != b.qualityValue.tight) {
+            return a.qualityValue.tight > b.qualityValue.tight;
         }
-        const double norm = std::hypot(candidate.x(), candidate.y());
-        bool wins = false;
-        if (q.pairs > best.pairs) {
-            wins = true;  // 覆盖更多，直接胜出。
-        } else if (q.pairs == best.pairs) {
-            if (q.tight != best.tight) {
-                wins = q.tight > best.tight;
-            } else if (std::abs(q.meanResidual - best.meanResidual) > 1e-9) {
-                wins = q.meanResidual < best.meanResidual;
-            } else if (std::abs(q.meanCenterResidual - best.meanCenterResidual) > 1e-9) {
-                // 轴向残差相同（脚都贴在槽轴上，沿轴滑移不算错位）时取更接近孔心
-                // 的平移：模型按孔中心 authored，槽的轴向自由度只属于 seating，不
-                // 属于放置。RJ-064 实测：δ=−4.200 与 −4.850 轴向残差同为 0，
-                // |δ|-tie-break 选了滑向零的 −4.200，把本体特征（安装柱）从孔心
-                // 拽偏 0.65mm——元件吊起 1.756mm。中心化 −4.850 才是 authoring。
-                wins = q.meanCenterResidual < best.meanCenterResidual;
-            } else if (std::abs(q.meanNormalizedCenter - best.meanNormalizedCenter) > 1e-9) {
-                // 平均孔心残差也相同（脚成对对称：δ 增大让上排对中、下排偏出，减小
-                // 则相反——均值天然相等）时按横向余量归一化：宽脚（余量小）滑移余地
-                // 小，必须对中；窄脚（余量大）本就能停在槽内任何处。KH-TYPE-C 实测：
-                // 上排脚 in=0.15（余量 0.15）、下排 in=0.05（余量 0.25），两个 δ 的
-                // 平均偏心同为 0.173mm，归一化后 0.425 vs 0.581——宽脚对中的那个
-                // 才是 authoring（用户目视：滑向窄脚对中的那个“站歪了”）。
-                wins = q.meanNormalizedCenter < best.meanNormalizedCenter;
-            } else {
-                wins = norm < bestNorm - 1e-9;
+        if (std::abs(a.qualityValue.meanResidual - b.qualityValue.meanResidual) > 1e-9) {
+            return a.qualityValue.meanResidual < b.qualityValue.meanResidual;
+        }
+        if (std::abs(a.qualityValue.meanCenterResidual - b.qualityValue.meanCenterResidual) > 1e-9) {
+            // 轴向残差相同（脚都贴在槽轴上，沿槽滑移不算错位）时取更接近孔心
+            // 的平移：模型按孔中心 authored，槽的轴向自由度只属于 seating，不
+            // 属于放置。RJ-064 实测：δ=−4.200 与 −4.850 轴向残差同为 0，
+            // |δ|-tie-break 选了滑向零的 −4.200，把本体特征（安装柱）从孔心
+            // 拽偏 0.65mm——元件吊起 1.756mm。中心化 −4.850 才是 authoring。
+            return a.qualityValue.meanCenterResidual < b.qualityValue.meanCenterResidual;
+        }
+        if (std::abs(a.qualityValue.meanNormalizedCenter - b.qualityValue.meanNormalizedCenter) > 1e-9) {
+            // 平均孔心残差也相同（脚成对对称：δ 增大让上排对中、下排偏出，减小
+            // 则相反——均值天然相等）时按横向余量归一化：宽脚（余量小）滑移余地
+            // 小，必须对中；窄脚（余量大）本就能停在槽内任何处。KH-TYPE-C 实测：
+            // 上排脚 in=0.15（余量 0.15）、下排 in=0.05（余量 0.25），两个 δ 的
+            // 平均偏心同为 0.173mm，归一化后 0.425 vs 0.581——宽脚对中的那个
+            // 才是 authoring（用户目视：滑向窄脚对中的那个“站歪了”）。
+            return a.qualityValue.meanNormalizedCenter < b.qualityValue.meanNormalizedCenter;
+        }
+        return a.norm < b.norm;
+    };
+    std::vector<scoredCandidate> scored;
+    scored.reserve(candidates.size() + 1);
+    scored.push_back({QPointF(0.0, 0.0), quality(QPointF(0.0, 0.0)), 0.0});
+    for (const QPointF& candidate : candidates) {
+        scored.push_back({candidate, quality(candidate), std::hypot(candidate.x(), candidate.y())});
+    }
+    std::size_t maxPairs = 0;
+    for (const scoredCandidate& entry : scored) {
+        maxPairs = std::max(maxPairs, entry.qualityValue.pairs);
+    }
+    const scoredCandidate* topGroup = nullptr;       // 对数 = maxPairs
+    const scoredCandidate* runnerGroup = nullptr;    // 对数 = maxPairs − 1
+    for (const scoredCandidate& entry : scored) {
+        if (entry.qualityValue.pairs == maxPairs) {
+            if (topGroup == nullptr || betterInGroup(entry, *topGroup)) {
+                topGroup = &entry;
             }
-        } else {
-            // 少一对（合格线只放宽一对）：只有“对中数多出整幅图案四分之一”才拿覆盖率
-            // 换贴合度——TYPE-C-24P 的 2→13（16 对的图案）是真错位被纠正；只多对中
-            // 一两根却丢一整对平移的（HR851178A 式），是拿整体图案换局部巧合。
-            wins = q.tight >= best.tight + (maxPairs + 3) / 4;
-        }
-        if (wins) {
-            best = q;
-            bestNorm = norm;
-            delta = candidate;
+        } else if (entry.qualityValue.pairs + 1 == maxPairs) {
+            if (runnerGroup == nullptr || betterInGroup(entry, *runnerGroup)) {
+                runnerGroup = &entry;
+            }
         }
     }
+    const scoredCandidate* chosen = topGroup;
+    if (runnerGroup != nullptr && topGroup != nullptr
+        && runnerGroup->qualityValue.tight >= topGroup->qualityValue.tight + (maxPairs + 3) / 4) {
+        // 少一对（合格线只放宽一对）：只有“对中数多出整幅图案四分之一”才拿覆盖率
+        // 换贴合度——TYPE-C-24P 的 2→13（16 对的图案）是真错位被纠正；只多对中
+        // 一两根却丢一整对平移的，是拿整体图案换局部巧合。
+        chosen = runnerGroup;
+    }
+    const matchQuality base = scored.front().qualityValue;
+    const matchQuality best = chosen != nullptr ? chosen->qualityValue : base;
+    const double bestNorm = chosen != nullptr ? chosen->norm : 0.0;
+    QPointF delta = chosen != nullptr ? chosen->delta : QPointF(0.0, 0.0);
     const std::size_t bestCoverage = best.pairs;
     const std::size_t baseCoverage = base.pairs;
     align.bestPairs = best.pairs;
