@@ -182,7 +182,11 @@ inline int fromLayerTypeToAltium(IR::LayerType layer) {
         case IR::LayerType::EdgeCuts:
             return 57;  // Mechanical 1 (library body outline)
         case IR::LayerType::KeepOut:
-            return 56;  // Keepout
+            // 封装里的该层来自源数据的「元件体轮廓」（EasyEDA SOLIDREGION 层 99，
+            // 唯一生产者），不是布线禁止区：Altium 没有庭院层，画到机械层是它
+            // 的忠实对应物（KiCad 侧对应 F.CrtYd）。落到 56（Keep-Out）会在每块
+            // 板上凭空禁止元件本体下方的布线，落到 ISBOARDCUTOUT 更是掏洞。
+            return 57;  // Mechanical 1（本体轮廓，无电气含义）
         case IR::LayerType::TopAssembly:
             return 57;  // Mechanical 1
         case IR::LayerType::BottomAssembly:

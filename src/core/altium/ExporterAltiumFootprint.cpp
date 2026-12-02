@@ -221,7 +221,15 @@ AltiumPcbComponent ExporterAltiumFootprint::convertFootprint(const IR::Footprint
         component.texts.append(convertText(text));
     }
 
-    // 转换区域
+    // 转换区域。IR 的 KeepOut 类区域只有一个来源：EasyEDA SOLIDREGION 层 99，
+    // 即「元件体轮廓」（实测每件封装恰好一个，尺寸等于型号里的 L×W 本体，不含
+    // 引脚：SOD-123 2.70×1.60、TO-252 6.10×6.60 无 tab、USB-C 8.94×7.32）。它
+    // 照常写入——封装包围盒（进而封装原点与模型对齐）依赖它，删掉会让已验收的
+    // 焊盘位置移动；但落点必须是机械层：KiCad 侧把它画成 F.CrtYd 边线，Altium
+    // 里没有庭院层，其电气等价物是另行的 ComponentBody。此前它被写成 Keep-Out
+    // 层 + ISBOARDCUTOUT=TRUE：后者在每块板上按元件本体掏一个洞，前者会在元件
+    // 下方凭空禁止布线，两者都不是源数据的意思。封装级的真实挖空另有通道：
+    // EasyEDA HOLE 记录 → 机械孔 → 带孔焊盘。
     for (const IR::FootprintRegionIR& region : data.regions) {
         component.regions.append(convertSolidRegion(region));
     }
@@ -573,7 +581,9 @@ AltiumPcbText ExporterAltiumFootprint::convertText(const IR::FootprintTextIR& te
 AltiumPcbRegion ExporterAltiumFootprint::convertSolidRegion(const IR::FootprintRegionIR& region) {
     AltiumPcbRegion altiumRegion;  // 转换后的 Altium 区域记录。
     altiumRegion.layer = static_cast<uint8_t>(AltiumLayerMap::fromLayerTypeToAltium(region.layer));
-    altiumRegion.isBoardCutout = region.isKeepOut;
+    // 禁止区不等于板切割：Altium 的 ISBOARDCUTOUT 会从板上减去材料，而 keep-out
+    // 只是布线约束。封装图元一律不带该标志（源数据的本体轮廓已在调用处不写入，
+    // 真实的封装挖空走机械孔通道）。
     altiumRegion.v7LayerName = AltiumLayerMap::toLayerName(altiumRegion.layer);
 
     // IR vertices 已经是解析后的 QList<QPointF>，单位 mm

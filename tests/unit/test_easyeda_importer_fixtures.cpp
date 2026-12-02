@@ -3,6 +3,7 @@
 #include "core/altium/readers/AltiumPcbLibReader.h"
 #include "core/altium/readers/AltiumSchLibReader.h"
 #include "core/altium/utils/AltiumConstants.h"
+#include "core/altium/utils/AltiumCoord.h"
 #include "core/easyeda/EasyedaFootprintImporter.h"
 #include "core/easyeda/EasyedaSymbolImporter.h"
 #include "core/ir/FootprintDataConverter.h"
@@ -822,6 +823,79 @@ private slots:
         QVERIFY(foundPad);
         QVERIFY(foundTrack);
         QVERIFY(foundFill);
+    }
+
+    /**
+     * @brief 元件体轮廓（IR 的 KeepOut 类，唯一来源是 EasyEDA SOLIDREGION 层 99）
+     *        写进 Altium 封装时落机械层且绝不带 ISBOARDCUTOUT：该标志会从板上
+     *        按元件本体掏洞，Keep-Out 层则会在本体下方凭空禁止布线。图元本身
+     *        保留——封装原点由图元包围盒定，删掉它会让已验收的焊盘位置移动。
+     */
+    void testFootprintBodyOutlineIsMechanicalNotBoardCutout() {
+        // footprint：测试用封装数据。
+        IR::FootprintComponentIR footprint;
+        footprint.name = QStringLiteral("BODY_OUTLINE_FIX");
+        // pad：测试用焊盘数据。
+        IR::FootprintPadIR pad;
+        pad.number = QStringLiteral("1");
+        pad.position = QPointF(0.0, 0.0);
+        pad.size = QSizeF(1.0, 1.0);
+        pad.padType = IR::PadType::Smd;
+        footprint.pads.append(pad);
+        // body：元件体轮廓（不对称矩形，用来暴露包围盒是否仍参与定原点）。
+        IR::FootprintRegionIR body;
+        body.layer = IR::LayerType::KeepOut;
+        body.isKeepOut = true;
+        body.vertices = {QPointF(-3.0, -2.0), QPointF(5.0, -2.0), QPointF(5.0, 2.0), QPointF(-3.0, 2.0)};
+        footprint.regions.append(body);
+        // paste：锡膏层区域，另一类图元，照常写入。
+        IR::FootprintRegionIR paste;
+        paste.layer = IR::LayerType::TopPaste;
+        paste.vertices = {QPointF(-0.5, -0.5), QPointF(0.5, -0.5), QPointF(0.5, 0.5)};
+        footprint.regions.append(paste);
+
+        // outputDir：测试隔离的临时目录。
+        QTemporaryDir outputDir;
+        QVERIFY(outputDir.isValid());
+        // outputPath：测试使用的文件系统路径。
+        const QString outputPath = outputDir.filePath(QStringLiteral("body-outline.PcbLib"));
+        // exporter：负责生成测试输出的导出器实例。
+        ExporterAltiumFootprint exporter;
+        QVERIFY(exporter.exportFootprintLibrary({footprint}, QStringLiteral("body-outline"), outputPath));
+        QVERIFY2(exporter.diagnostics().isEmpty(), qPrintable(exporter.diagnostics().join('\n')));
+
+        // reader：负责回读生成内容的 reader 实例。
+        AltiumPcbLibReader reader;
+        QVERIFY2(reader.open(outputPath), qPrintable(reader.errorString()));
+        // objects：测试构造的 JSON 数据对象。
+        QVector<AltiumPcbLibReader::PrimitiveRecord> objects;
+        QVERIFY2(reader.readFootprintObjects(QStringLiteral("BODY_OUTLINE_FIX"), &objects),
+                 qPrintable(reader.errorString()));
+
+        // regionCount：写入封装的区域图元个数。
+        int regionCount = 0;
+        // bodyLayer：本体轮廓落在的 Altium V7 层名。
+        QString bodyLayer;
+        for (const auto& object : objects) {
+            if (object.objectId == AltiumConstants::PCB_OBJECT_PAD) {
+                QVERIFY(object.hasPadFields);
+                // 包围盒 X 跨度 [-3, 5] → 中心 +1mm，图元整体平移 −1mm。
+                QCOMPARE(object.pad.locationX, AltiumCoord::mmToRaw(-1.0));
+                continue;
+            }
+            if (object.objectId != AltiumConstants::PCB_OBJECT_REGION) {
+                continue;
+            }
+            QVERIFY(object.hasRegionFields);
+            ++regionCount;
+            QVERIFY2(!object.region.parameters.contains(QStringLiteral("ISBOARDCUTOUT")),
+                     qPrintable(object.region.parameters.value(QStringLiteral("V7_LAYER"))));
+            if (object.region.vertices.size() == 4) {
+                bodyLayer = object.region.parameters.value(QStringLiteral("V7_LAYER"));
+            }
+        }
+        QCOMPARE(regionCount, 2);
+        QCOMPARE(bodyLayer, QStringLiteral("MECHANICAL1"));
     }
 
     // 验证几何规范化器接受不同类型的空白分隔符。
