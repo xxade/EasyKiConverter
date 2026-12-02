@@ -903,11 +903,13 @@ AltiumXYAlign alignLegsToHoles(const std::vector<Leg>& legs, const std::vector<A
         std::size_t tight = 0;   // 残差 ≤ centroidNoiseTolerance 的对（轴心重合）。
         double meanResidual = 0.0;       // 平均轴心残差（“落进孔”的物理量）。
         double meanCenterResidual = 0.0; // 平均到孔心的残差（authoring 对齐偏好）。
+        double meanNormalizedCenter = 0.0; // 到孔心残差 ÷ 该脚横向余量+噪声 的均值。
     };
     const auto quality = [&](const QPointF& delta) {
         matchQuality q;
         double sum = 0.0;
         double sumCenter = 0.0;
+        double sumNormalized = 0.0;
         const std::vector<int> owners = matchLegs(delta);
         for (std::size_t hole = 0; hole < owners.size(); ++hole) {
             const int owner = owners[hole];
@@ -916,15 +918,21 @@ AltiumXYAlign alignLegsToHoles(const std::vector<Leg>& legs, const std::vector<A
             }
             const QPointF placed = legs[static_cast<std::size_t>(owner)].centroid + delta;
             const double residual = holeAxisDistance(placed, holes[hole]);
+            const double center = distance(placed, holes[hole].center);
             ++q.pairs;
             sum += residual;
-            sumCenter += distance(placed, holes[hole].center);
+            sumCenter += center;
+            // 横向余量小的脚（过盈/宽刃）几乎没有滑移自由——它必须对中；余量大的
+            // 脚可以停在槽内任何处。归一化残差把这个差别量出来。
+            const double lateralSlack = qMax(0.0, holes[hole].radius - legs[static_cast<std::size_t>(owner)].inradius);
+            sumNormalized += center / (lateralSlack + centroidNoiseTolerance);
             if (residual <= centroidNoiseTolerance + 1e-9) {
                 ++q.tight;
             }
         }
         q.meanResidual = q.pairs > 0 ? sum / static_cast<double>(q.pairs) : 0.0;
         q.meanCenterResidual = q.pairs > 0 ? sumCenter / static_cast<double>(q.pairs) : 0.0;
+        q.meanNormalizedCenter = q.pairs > 0 ? sumNormalized / static_cast<double>(q.pairs) : 0.0;
         return q;
     };
 
@@ -1015,6 +1023,14 @@ AltiumXYAlign alignLegsToHoles(const std::vector<Leg>& legs, const std::vector<A
                 // |δ|-tie-break 选了滑向零的 −4.200，把本体特征（安装柱）从孔心
                 // 拽偏 0.65mm——元件吊起 1.756mm。中心化 −4.850 才是 authoring。
                 wins = q.meanCenterResidual < best.meanCenterResidual;
+            } else if (std::abs(q.meanNormalizedCenter - best.meanNormalizedCenter) > 1e-9) {
+                // 平均孔心残差也相同（脚成对对称：δ 增大让上排对中、下排偏出，减小
+                // 则相反——均值天然相等）时按横向余量归一化：宽脚（余量小）滑移余地
+                // 小，必须对中；窄脚（余量大）本就能停在槽内任何处。KH-TYPE-C 实测：
+                // 上排脚 in=0.15（余量 0.15）、下排 in=0.05（余量 0.25），两个 δ 的
+                // 平均偏心同为 0.173mm，归一化后 0.425 vs 0.581——宽脚对中的那个
+                // 才是 authoring（用户目视：滑向窄脚对中的那个“站歪了”）。
+                wins = q.meanNormalizedCenter < best.meanNormalizedCenter;
             } else {
                 wins = norm < bestNorm - 1e-9;
             }
