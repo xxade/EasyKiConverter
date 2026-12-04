@@ -57,7 +57,7 @@ namespace {
  * @details EasyEDA 封装画布是俯视且 Y 轴向下，而 Altium PCB 俯视坐标系 Y 轴向上。
  *          若不做镜像，导出的封装相对 3D 模型呈镜像（焊盘排布上下颠倒）。
  *          3D 模型几何不受影响：模型按原始 STEP 坐标渲染（与 Altium 放置后的
- *          焊盘图案同向，目视验证全部直放对位）；模型放置偏移与底面贴板的
+ *          焊盘图案同向）；模型放置偏移与底面贴板的
  *          DZ 抬升由 generateComponentBody 按 STEP 包围盒与孔通行 seating 计算。
  * @param component 待转换的 Altium 封装组件。
  */
@@ -221,24 +221,22 @@ AltiumPcbComponent ExporterAltiumFootprint::convertFootprint(const IR::Footprint
         component.texts.append(convertText(text));
     }
 
-    // 转换区域。IR 的 KeepOut 类区域只有一个来源：EasyEDA SOLIDREGION 层 99，
-    // 即「元件体轮廓」（实测每件封装恰好一个，尺寸等于型号里的 L×W 本体，不含
-    // 引脚：SOD-123 2.70×1.60、TO-252 6.10×6.60 无 tab、USB-C 8.94×7.32）。
+    // 转换区域。IR 的 KeepOut 类区域在封装路径只有一个来源：EasyEDA SOLIDREGION
+    // 层 99，即「元件体轮廓」（通常每件封装一块，个别元件被源数据拆成几块；尺寸
+    // 等于型号里的 L×W 本体、不含引脚，故小于含引脚的 STEP 模型包围盒）。
     //
-    // 这个多边形**不写入** Altium 封装：Altium выражает корпус元件а отдельной
-    // записью ComponentBody (ObjectID=12), которую данный экспортёр уже строит из
-    // вершинного包围盒 STEP-модели — полигон есть её дубль, только из исходных
-    // данных автора. Записанный он доставлял вред дважды: как Keep-Out +
-    // ISBOARDCUTOUT=TRUE он вычитал корпус из платы, а переселённый на
-    // Mechanical 13, он всё равно ложился лишним контуром поверх ComponentBody.
+    // 这个多边形**不写入** Altium 封装：Altium 用单独的 ComponentBody 记录
+    // (ObjectID=12) 表达元件本体，本导出器已按 STEP 顶点包围盒生成该记录——
+    // 多边形只是它在源作者坐标系下的副本。写入它曾两次有害：作为 Keep-Out +
+    // ISBOARDCUTOUT=TRUE 时它把本体从板上减掉；迁到 Mechanical 13 后仍是
+    // ComponentBody 之上的多余轮廓。
     //
-    // Но участие в геометрии сохранять обязательно:封装包围盒 (placeBounds ниже,
-    // padOffset, и центровка centerComponent) считается по всем图元 включая этот
-    // контур. Убрать его из расчёта — значит сдвинуть封装原点 и уже принятые
-    // позиции площадок. Поэтому он конвертируется и участвует во всех расчётах,
-    // а удаляется из выходного компонента в самом конце (см. bodyOutlineIndices).
-    //封装级的真实挖空另有通道：EasyEDA HOLE 记录 → 机械孔 → 带孔焊盘。
-    QList<int> bodyOutlineIndices;  // Индексы контуров元件а в component.regions.
+    // 但几何参与必须保留：封装包围盒（placeBounds、padOffset 与 centerComponent
+    // 的居中）按全部图元计算，含这个轮廓。从计算中移除它就会移动封装原点与
+    // 既有焊盘位置。因此它照常转换、参与全部计算，只在输出组件的最后一步删除
+    // （见 bodyOutlineIndices）。
+    // 封装级的真实挖空另有通道：EasyEDA HOLE 记录 → 机械孔 → 带孔焊盘。
+    QList<int> bodyOutlineIndices;  // 元件体轮廓在 component.regions 中的下标。
     for (const IR::FootprintRegionIR& region : data.regions) {
         if (region.isKeepOut || region.layer == IR::LayerType::KeepOut) {
             bodyOutlineIndices.append(component.regions.size());
@@ -267,7 +265,7 @@ AltiumPcbComponent ExporterAltiumFootprint::convertFootprint(const IR::Footprint
     const double centerRawX = placeBounds.valid ? (placeBounds.minX + placeBounds.maxX) / 2.0 : 0.0;
     const double centerRawY = placeBounds.valid ? (placeBounds.minY + placeBounds.maxY) / 2.0 : 0.0;
     // 焊盘铜面 AABB 中心（毫米，画布坐标）：3D 模型应对齐到铜面中心而非位置点
-    // 中心——不对称封装（TO-252：5.71mm tab 盘 vs 2.41mm 引脚盘）两者差 0.84mm。
+    // 中心——不对称封装（大散热盘 5.71mm 对小信号盘 2.41mm）两者中心差 0.84mm。
     double padMinX = 0.0, padMaxX = 0.0, padMinY = 0.0, padMaxY = 0.0;
     bool padsValid = false;
     for (const IR::FootprintPadIR& pad : data.pads) {
@@ -424,14 +422,11 @@ AltiumPcbComponent ExporterAltiumFootprint::convertFootprint(const IR::Footprint
         generateComponentBody(component);
     }
 
-    // Контур元件а (EasyEDA SOLIDREGION 层 99) из вывода удаляется — см. большой
-    // комментарий в месте конвертации областей. Срезается здесь, а не раньше:
-    // placeBounds/padOffset (строка 266), centerComponent (632) и
-    // generateComponentBody (756) считают包围盒 по всем图元, включая этот контур,
-    // и любое изменение набора图元 сдвинуло бы封装原点 и уже принятые позиции
-    // площадок. Удаление записи не трогает ни координаты, ни порядок остальных
-    // примитивов, поэтому выход байт-в-байт совпадает с прежним для всех
-    //图元, кроме самого удалённого полигона.
+    // 元件体轮廓（EasyEDA SOLIDREGION 层 99）在此从输出删除——完整说明见区域
+    // 转换处。只能切在这里，不能更早：placeBounds/padOffset、centerComponent 与
+    // generateComponentBody 都按全部图元（含该轮廓）计算包围盒，改动图元集合
+    // 就会移动封装原点与既有焊盘位置。删除记录不触碰其余图元的坐标与顺序，
+    // 因此除该多边形本身外，输出与删除前逐字节一致。
     for (int i = bodyOutlineIndices.size() - 1; i >= 0; --i) {
         component.regions.removeAt(bodyOutlineIndices.at(i));
     }
@@ -465,9 +460,9 @@ AltiumPcbPad ExporterAltiumFootprint::convertPad(const IR::FootprintPadIR& pad) 
         altiumPad.holeSize = AltiumCoord::mmToRaw(pad.holeSize);
         // 焊盘自身旋转（画布 CCW 角，Altium 渲染系与图元同一 Y 镜像约定）。IR size
         // 是未旋转的比例，槽孔长轴角按它推得——孔与铜都随该旋转落到画面上。圆形
-        // 焊盘旋转不可见（对称），椭圆/矩形通孔焊盘缺了它会转错方向：DC 座的
-        // Ø0.9×2.6 竖槽按源数据应是横槽，安装环因此穿不过孔、被顶在板面上。
-        // 表贴焊盘不写：其铜箔形状另有源多边形，已验收库按现状目视通过，不动。
+        // 焊盘旋转不可见（对称），椭圆/矩形通孔焊盘缺了它会转错方向：Ø0.9×2.6
+        // 的竖槽丢了旋转就成了横槽，安装环穿不过孔、被顶在板面上。
+        // 表贴焊盘不写：其铜箔形状另有源多边形，按现有渲染约定不动。
         altiumPad.rotation = std::fmod(pad.rotation, 360.0);
         if (altiumPad.rotation < 0.0) {
             altiumPad.rotation += 360.0;
@@ -732,9 +727,9 @@ static bool stepVertexBounds(const QByteArray& step, double* minX, double* maxX,
         *maxZ = hiZ;
         if (legCenterX && legCenterY) {
             // 最低顶点（引脚/安装柱尖端，Z 贴近底面） XY 顶点均值中心：通孔元件
-            // 的焊接脚/安装柱应与安装孔对齐。不用包围盒中心——不对称脚图案（RJ45
-            // 变压器安装腿、偏置脚尖带）的 bbox 中心偏离真实脚位中心，会把已接受
-            // 的放置平移 1mm 以上；采样密度偏置（如 G5V 继电器 0.5/0.3mm 脚宽差）
+            // 的焊接脚/安装柱应与安装孔对齐。不用包围盒中心——不对称脚图案（信号
+            // 腿加偏置安装腿、脚尖带状）的 bbox 中心偏离真实脚位中心，会把既有
+            // 放置平移 1mm 以上；采样密度偏置（同类引脚 0.5/0.3mm 宽度差）
             // 造成的脚↔孔整体错位由 seating 阶段的 computeXYDelta 按脚组质心补偿，
             // 不靠放置规则修正（SMD 分支用网格包围盒中心所以不受影响）。
             double sumX = 0.0, sumY = 0.0;
@@ -888,7 +883,7 @@ void ExporterAltiumFootprint::generateComponentBody(AltiumPcbComponent& componen
             // 通孔元件 XY 自动对位：脚↔孔图案的全候选刚体平移搜索（见
             // computeXYDelta）——所有脚落进各自孔且所有孔有脚才无告警；覆盖不
             // 足时按最大覆盖平移并逐脚/逐孔警告。部分覆盖的平移超 8mm 视为数
-            // 据异常不移动；全部脚进孔的平移不受上限（EC11 式 9.7mm 错位）。
+            // 据异常不移动；全部脚进孔的平移不受上限（authoring 错位可达 9.7mm）。
             if (hasThroughHolePad && !seatingHoles.empty()) {
                 const AltiumXYAlign xyAlign = AltiumStepSeating::computeXYDelta(stepVertices, seatingHoles);
                 fprintf(stderr, "[xy] %s legs=%zu/%zu holes=%zu/%zu\n",
@@ -910,9 +905,9 @@ void ExporterAltiumFootprint::generateComponentBody(AltiumPcbComponent& componen
             }
             // SMD 端子自检（只报告、不移动）：模型底面接触带应触及焊盘。只有当
             // “换一个轴向就全对上了”才告警——那是可证伪的陈述（存储的 ROTZ 与
-            // 焊盘图案不符，如 IND-SMD_4P-L12.2：当前朝向八个端子一个盘都不沾，
-            // 而某个 ΔROTZ 全沾）；各朝向都对不上的情况沉默，理由见
-            // checkSmdTerminals 文档。是否据此改放置由可见性验收决定，这里不猜。
+            // 焊盘图案不符：当前朝向全部端子一个盘都不沾，而某个 ΔROTZ 全沾）；
+            // 各朝向都对不上的情况沉默，理由见 checkSmdTerminals 文档。
+            // 是否据此改放置交由人工目检确认，这里不猜。
             if (!hasThroughHolePad) {
                 std::vector<AltiumSmdPadRect> padRects;
                 padRects.reserve(static_cast<std::size_t>(component.pads.size()));
@@ -938,8 +933,8 @@ void ExporterAltiumFootprint::generateComponentBody(AltiumPcbComponent& componen
                     && smdCheck.altDeg != 0 && smdCheck.altTouched * 2 >= smdCheck.padsTotal) {
                     // 只有当“换一个轴向就全对上了”时才开口：那是可证伪的陈述
                     // （存储的 ROTZ 与焊盘图案不符）。各朝向都对不上的情况保持
-                    // 沉默——底部接触带常常只是壳体塑料缘（SIM 座 82 顶点围成一圈，
-                    // 真正的触点在 z=+0.24 落在盘上），顶点采样无法区分“缘”与
+                    // 沉默——底部接触带常常只是壳体塑料缘（一整圈顶点围成环，
+                    // 真正的触点在更高一个平面上落在盘上），顶点采样无法区分“缘”与
                     // “错位的端子”，报出来是噪声。数字仍留在 [smdchk] 调试行里。
                     if (smdCheck.altVariants == 1) {
                         fprintf(stderr, "[warn] %s SMD terminals: %zu/%zu pads touched; ROTZ+%d would "

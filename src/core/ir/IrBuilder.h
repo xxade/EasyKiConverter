@@ -121,7 +121,7 @@ inline SymbolComponentIR toSymbolIR(const SymbolData& data) {
             }
 
             // 方向由 stub 路径几何推导：锚点是引脚尖端，stub 另一端是主体侧端点。
-            // 不同源的绘制方向不同（C178529 从锚点向主体内画，电容符号从主体向锚点外画），
+            // 不同源的绘制方向不同（有的从锚点向主体内画，电容类从主体向锚点外画），
             // rotation 字段也可能反转，因此只有几何推导可靠；解析失败时回退 rotation。
             // EasyEDA 画布 Y 轴向下：Δy 正为视觉朝下，Δx 正为视觉朝右。
             pir.direction = EasyedaPinTypeMap::toPinDirection(pin.settings.rotation);
