@@ -827,15 +827,17 @@ private slots:
 
     /**
      * @brief 元件体轮廓（IR 的 KeepOut 类，唯一来源是 EasyEDA SOLIDREGION 层 99）
-     *        写进 Altium 封装时落 Top Assembly（Mechanical 13）且绝不带
-     *        ISBOARDCUTOUT：该标志会从板上按元件本体掏洞，Keep-Out 层则会在本体
-     *        下方凭空禁止布线。Corpus-контур для сборочного чертежа в Altium
-     *        живёт на Assembly-слоях (13 top / 12 bottom) — так же рисуют
-     *        эталонные библиотеки (CAP 0805/1206/1812/2220 → MECHANICAL13).
-     *        图元本身保留——封装原点由图元包围盒定，删掉它会让已验收的焊盘位置
-     *        移动。
+     *        不写入 Altium 封装：Altium 用 ComponentBody（ObjectID=12）表达元件
+     *        本体，该记录已由 STEP 顶点包围盒生成；源数据里的这个多边形是它的
+     *        副本，写成图元既当过 ISBOARDCUTOUT（在板上掏洞），也当过压在
+     *        ComponentBody 之上的多余轮廓。
+     *
+     *        几何参与保持不变：封装原点按全部图元的包围盒计算，包含这个轮廓。
+     *        所以测试断言两件事——输出里没有该多边形（只剩锡膏区域），以及焊盘
+     *        仍平移 −1mm，即轮廓跨度 [-3, 5] 要求的量。第二条专门捕捉「删早了」
+     *        的回归：在 centerComponent 之前裁剪会移动原点，连带已验收的焊盘。
      */
-    void testFootprintBodyOutlineIsAssemblyNotBoardCutout() {
+    void testFootprintBodyOutlineIsNotWrittenButStillFramesOrigin() {
         // footprint：测试用封装数据。
         IR::FootprintComponentIR footprint;
         footprint.name = QStringLiteral("BODY_OUTLINE_FIX");
@@ -876,14 +878,13 @@ private slots:
         QVERIFY2(reader.readFootprintObjects(QStringLiteral("BODY_OUTLINE_FIX"), &objects),
                  qPrintable(reader.errorString()));
 
-        // regionCount：写入封装的区域图元个数。
+        // regionCount：写入封装的区域图元个数（轮廓已剔除，应只剩锡膏一块）。
         int regionCount = 0;
-        // bodyLayer：本体轮廓落在的 Altium V7 层名。
-        QString bodyLayer;
         for (const auto& object : objects) {
             if (object.objectId == AltiumConstants::PCB_OBJECT_PAD) {
                 QVERIFY(object.hasPadFields);
-                // 包围盒 X 跨度 [-3, 5] → 中心 +1mm，图元整体平移 −1mm。
+                // 包围盒 X 跨度 [-3, 5] → 中心 +1mm，图元整体平移 −1mm:
+                // 轮廓虽不写出，原点仍由它定 — «删早了»的回归会 здесь 崩掉。
                 QCOMPARE(object.pad.locationX, AltiumCoord::mmToRaw(-1.0));
                 continue;
             }
@@ -894,12 +895,10 @@ private slots:
             ++regionCount;
             QVERIFY2(!object.region.parameters.contains(QStringLiteral("ISBOARDCUTOUT")),
                      qPrintable(object.region.parameters.value(QStringLiteral("V7_LAYER"))));
-            if (object.region.vertices.size() == 4) {
-                bodyLayer = object.region.parameters.value(QStringLiteral("V7_LAYER"));
-            }
+            // Ни один записанный регион не есть четырёхвершинный контур元件а.
+            QVERIFY(object.region.vertices.size() != 4);
         }
-        QCOMPARE(regionCount, 2);
-        QCOMPARE(bodyLayer, QStringLiteral("MECHANICAL13"));
+        QCOMPARE(regionCount, 1);
     }
 
     // 验证几何规范化器接受不同类型的空白分隔符。

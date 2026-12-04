@@ -223,16 +223,26 @@ AltiumPcbComponent ExporterAltiumFootprint::convertFootprint(const IR::Footprint
 
     // 转换区域。IR 的 KeepOut 类区域只有一个来源：EasyEDA SOLIDREGION 层 99，
     // 即「元件体轮廓」（实测每件封装恰好一个，尺寸等于型号里的 L×W 本体，不含
-    // 引脚：SOD-123 2.70×1.60、TO-252 6.10×6.60 无 tab、USB-C 8.94×7.32）。它
-    // 照常写入——封装包围盒（进而封装原点与模型对齐）依赖它，删掉会让已验收的
-    // 焊盘位置移动。落点是 Top Assembly（Mechanical 13）：元件体的物理轮廓供
-    // 装配图使用，Altium 为此设有 Assembly 层（13 顶 / 12 底），参考库 Altium
-    // 同样把轮廓画在 MECHANICAL13（CAP 0805 2.00×1.27、1206 3.20×1.62、
-    // 2220 5.70×5.00）。此前它被写成 Keep-Out 层 + ISBOARDCUTOUT=TRUE：后者在
-    // 每块板上按元件本体掏一个洞，前者会在元件下方凭空禁止布线，两者都不是
-    // 源数据的意思。封装级的真实挖空另有通道：EasyEDA HOLE 记录 → 机械孔 →
-    // 带孔焊盘。
+    // 引脚：SOD-123 2.70×1.60、TO-252 6.10×6.60 无 tab、USB-C 8.94×7.32）。
+    //
+    // 这个多边形**不写入** Altium 封装：Altium выражает корпус元件а отдельной
+    // записью ComponentBody (ObjectID=12), которую данный экспортёр уже строит из
+    // вершинного包围盒 STEP-модели — полигон есть её дубль, только из исходных
+    // данных автора. Записанный он доставлял вред дважды: как Keep-Out +
+    // ISBOARDCUTOUT=TRUE он вычитал корпус из платы, а переселённый на
+    // Mechanical 13, он всё равно ложился лишним контуром поверх ComponentBody.
+    //
+    // Но участие в геометрии сохранять обязательно:封装包围盒 (placeBounds ниже,
+    // padOffset, и центровка centerComponent) считается по всем图元 включая этот
+    // контур. Убрать его из расчёта — значит сдвинуть封装原点 и уже принятые
+    // позиции площадок. Поэтому он конвертируется и участвует во всех расчётах,
+    // а удаляется из выходного компонента в самом конце (см. bodyOutlineIndices).
+    //封装级的真实挖空另有通道：EasyEDA HOLE 记录 → 机械孔 → 带孔焊盘。
+    QList<int> bodyOutlineIndices;  // Индексы контуров元件а в component.regions.
     for (const IR::FootprintRegionIR& region : data.regions) {
+        if (region.isKeepOut || region.layer == IR::LayerType::KeepOut) {
+            bodyOutlineIndices.append(component.regions.size());
+        }
         component.regions.append(convertSolidRegion(region));
     }
 
@@ -412,6 +422,18 @@ AltiumPcbComponent ExporterAltiumFootprint::convertFootprint(const IR::Footprint
     // 为 3D 模型生成 ComponentBody（基于封装包围盒）
     if (!component.models.isEmpty()) {
         generateComponentBody(component);
+    }
+
+    // Контур元件а (EasyEDA SOLIDREGION 层 99) из вывода удаляется — см. большой
+    // комментарий в месте конвертации областей. Срезается здесь, а не раньше:
+    // placeBounds/padOffset (строка 266), centerComponent (632) и
+    // generateComponentBody (756) считают包围盒 по всем图元, включая этот контур,
+    // и любое изменение набора图元 сдвинуло бы封装原点 и уже принятые позиции
+    // площадок. Удаление записи не трогает ни координаты, ни порядок остальных
+    // примитивов, поэтому выход байт-в-байт совпадает с прежним для всех
+    //图元, кроме самого удалённого полигона.
+    for (int i = bodyOutlineIndices.size() - 1; i >= 0; --i) {
+        component.regions.removeAt(bodyOutlineIndices.at(i));
     }
 
     return component;

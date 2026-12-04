@@ -182,16 +182,15 @@ inline int fromLayerTypeToAltium(IR::LayerType layer) {
         case IR::LayerType::EdgeCuts:
             return 57;  // Mechanical 1 (library body outline)
         case IR::LayerType::KeepOut:
-            // 封装里的该层来自源数据的「元件体轮廓」（EasyEDA SOLIDREGION 层 99，
-            // 唯一生产者），不是布线禁止区：落到 56（Keep-Out）会在每块板上凭空
-            // 禁止元件本体下方的布线，落到 ISBOARDCUTOUT 更是掏洞。Altium  нет
-            //庭院层;物理轮廓 корпуса для сборочного чертежа живёт на Assembly:
-            // Mechanical 13 = Top Assembly (69) / Mechanical 12 = Bottom (68),
-            // что совпадает с эталонными библиотеками Altium (CAP 0805/1206/1812/
-            // 2220 рисуют корпус именно на MECHANICAL13). Слой 99 не различает
-            // стороны, а图元封装 authored для верхней → Top Assembly; Altium сам
-            // перекинет его на Bottom Assembly при размещении на нижней стороне.
-            return 69;  // Mechanical 13 = Top Assembly
+            // Единственный производитель этого класса в IR — «元件体轮廓»
+            // (EasyEDA SOLIDREGION 层 99), и Altium-封装 такой图元 НЕ пишет:
+            // он вырезается из component.regions в самом конце convertFootprint
+            // (Altium выражает корпус записью ComponentBody). Так что для
+            // Altium-футпринтов это映射 недостижимо. Значение оставлено
+            // прямым: если настоящий keep-out когда-нибудь придёт из другого
+            // импортёра, он и есть Keep-Out (56) — ни 57 (механический слой,
+            // теряющий смысл для запрета), ни ISBOARDCUTOUT (вырез платы).
+            return 56;  // Keep-Out
         case IR::LayerType::TopAssembly:
             return 69;  // Mechanical 13 = Top Assembly
         case IR::LayerType::BottomAssembly:
