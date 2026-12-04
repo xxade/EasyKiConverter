@@ -422,13 +422,30 @@ AltiumPcbComponent ExporterAltiumFootprint::convertFootprint(const IR::Footprint
         generateComponentBody(component);
     }
 
-    // 元件体轮廓（EasyEDA SOLIDREGION 层 99）在此从输出删除——完整说明见区域
-    // 转换处。只能切在这里，不能更早：placeBounds/padOffset、centerComponent 与
-    // generateComponentBody 都按全部图元（含该轮廓）计算包围盒，改动图元集合
-    // 就会移动封装原点与既有焊盘位置。删除记录不触碰其余图元的坐标与顺序，
-    // 因此除该多边形本身外，输出与删除前逐字节一致。
-    for (int i = bodyOutlineIndices.size() - 1; i >= 0; --i) {
-        component.regions.removeAt(bodyOutlineIndices.at(i));
+    // 元件体轮廓（EasyEDA SOLIDREGION 层 99）的去留取决于有没有 ComponentBody
+    // 能替代它。该记录只在封装带 3D 模型且包围盒有效时才生成（见
+    // generateComponentBody 的两处提前返回），所以判据取「本体记录确实存在」
+    // 而非「模型字段非空」：
+    //  · 有 ComponentBody —— 轮廓是它的源坐标系副本，从输出删除；
+    //  · 无 ComponentBody —— 轮廓是该封装唯一的本体表示，删掉就什么都不剩，
+    //    于是保留，并从 Keep-Out (56) 迁到 Top Assembly (Mechanical 13)：Altium
+    //    在本体 silhouette 层放图形，而 Keep-Out 是禁布框，画在那儿语义错误。
+    // 两种情形下几何参与都必须保留：封装包围盒（placeBounds、padOffset、
+    // centerComponent、generateComponentBody）按全部图元计算，含这个轮廓；更早
+    // 移除会移动封装原点与既有焊盘位置。这里只删记录或改层名，不触碰其余图元
+    // 的坐标与顺序，因此除该多边形自身外输出与删除前逐字节一致。
+    if (!component.bodies.isEmpty()) {
+        for (int i = bodyOutlineIndices.size() - 1; i >= 0; --i) {
+            component.regions.removeAt(bodyOutlineIndices.at(i));
+        }
+    } else {
+        const int silhouetteLayer =
+            AltiumLayerMap::fromLayerTypeToAltium(IR::LayerType::TopAssembly);
+        for (int index : bodyOutlineIndices) {
+            AltiumPcbRegion& region = component.regions[index];
+            region.layer = static_cast<uint8_t>(silhouetteLayer);
+            region.v7LayerName = AltiumLayerMap::toLayerName(silhouetteLayer);
+        }
     }
 
     return component;
