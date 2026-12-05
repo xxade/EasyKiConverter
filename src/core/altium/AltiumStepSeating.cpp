@@ -251,11 +251,13 @@ constexpr double legAxisNoiseTolerance = 0.15;
 constexpr double legSplayTolerance = 1.1;
 
 /**
- * @brief 最小有意义的对位平移（毫米）。
+ * @brief 最小有意义的几何差量（毫米）：对位平移与柱竖向延伸共用的噪声档。
  * @details 择优到“平均残差更小”一级时，会出现 0.001…0.03mm 的平移——它们只是
  *          网格噪声在中位数上的残留（Altium 的坐标栅格是 10mil=0.254mm，肉眼
  *          不可分辨），却会让每个均匀库的放置都被记一次“移动”。低于此值的
- *          候选根本不进入择优，δ=0 自然胜出。
+ *          候选根本不进入择优，δ=0 自然胜出。同一量级也用于竖向延伸判定：
+ *          切片键量化到 1µm，名义平面经三角化有 1-2µm 的 z 散布，不足以构成
+ *          一根柱子。
  */
 constexpr double microDeltaMm = 0.05;
 
@@ -676,10 +678,10 @@ AltiumSeatingResult AltiumStepSeating::computeSeat(const std::vector<AltiumStepP
     const std::vector<Leg> legs = collectLegs(slices, maxHoleRadius, true, false);
 
     // 板面之下“居中可穿孔”窄碎片的垂直柱（与 collectLegs 同一聚组容差：质心距 ≤
-    // 两半径和 + 0.35mm）。柱有竖向延伸（minZ < maxZ，跨多个切片）说明它是一根
-    // 柱状脚/爪——脚图案与孔图案错位时它整根悬在板背面侧，不限制坐面（安装爪
-    // −2.77…−1.10）。柱只有一个切片且没穿出板背（minZ ≥ −板厚）说明它是咬在
-    // 孔周板面上的搭爪/本体水平台阶，在其平面触板停住（角部卡扣只有 z=−0.40
+    // 两半径和 + 0.35mm）。柱有竖向延伸（maxZ − minZ ≥ microDeltaMm，跨多个切片）
+    // 说明它是一根柱状脚/爪——脚图案与孔图案错位时它整根悬在板背面侧，不限制坐面
+    // （安装爪 −2.77…−1.10）。柱只有一个切片且没穿出板背（minZ ≥ −板厚）说明它是
+    // 咬在孔周板面上的搭爪/本体水平台阶，在其平面触板停住（角部卡扣只有 z=−0.40
     // 一层，放行就让本体沉进板下）。
     struct narrowColumn {
         QPointF centroid;
@@ -861,7 +863,11 @@ AltiumSeatingResult AltiumStepSeating::computeSeat(const std::vector<AltiumStepP
                 } else {
                     // 非实心柱：有竖向延伸、已穿出板背、或离任何孔超过卡扣容差的，
                     // 是悬垂残片；单层、留在板厚内、贴着孔边的是咬在孔周的搭爪。
-                    const bool hangsFree = column->maxZ > column->minZ
+                    // 延伸门槛取 microDeltaMm 而非 maxZ > minZ：切片键量化到 1µm，
+                    // 名义平面的本体棱边经三角化就有 1-2µm 的 z 散布，按“有任何
+                    // 延伸”算柱子会把单层搭爪误放行成悬垂碎片（与 XY 模块的网格
+                    // 噪声同一档；真爪/真柱的实测延伸 ≥ 0.17mm 量级）。
+                    const bool hangsFree = column->maxZ - column->minZ >= microDeltaMm
                         || column->minZ < -boardThicknessMm
                         || column->axisDist > latchAxisTolerance;
                     if (hangsFree && !column->solid && !column->atHole

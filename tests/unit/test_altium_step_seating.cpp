@@ -821,6 +821,42 @@ private slots:
         QVERIFY(qAbs(result.seat - (-1.0)) < 1e-6);
     }
 
+    void testComputeSeat_subMicronJitterDoesNotCreateColumn() {
+        // 同一棱边碎片，但两个顶点在 z 上差 1µm（三角化的标称平面常有这种散布）。
+        // 切片键量化到 1µm：maxZ > minZ 成立而延伸只有 0.001mm——若按“有任何延伸”
+        // 算柱子，它就被放行悬垂，坐面落到更浅的凸缘环，单层搭爪沉板。延伸门槛
+        // 取 microDeltaMm 档，本碎片必须仍按单层处理：坐面 −1.0（最低一层）。
+        std::vector<AltiumStepPoint> points;
+        for (double z = -4.0; z <= -2.0; z += 0.1) {
+            points.push_back({0.1, 0.0, z});   // 细脚杆（通过）
+        }
+        points.push_back({0.9, 0.0, -1.0});    // “单层”碎片 +1µm 抖动
+        points.push_back({0.9, 0.0, -0.999});
+        for (double z = -0.5; z <= -0.4; z += 0.1) {
+            appendLeg(points, 0.0, 0.0, 0.8, z, z, 16);  // 稠密凸缘环（更浅）
+        }
+        appendLeg(points, 0.0, 0.0, 5.0, 0.0, 3.0, 32);
+        const auto holes = std::vector<AltiumSeatingHole>{circleHole(0.0, 0.0, 0.5)};
+        const auto result = AltiumStepSeating::computeSeat(points, holes);
+        QVERIFY(result.valid);
+        QVERIFY(qAbs(result.seat - (-1.0)) < 1e-6);
+        // 对照：真柱状碎片（延伸 0.17mm ≥ 门槛）语义不变——仍按悬垂放行，
+        // 坐面落更浅的凸缘环（sparseChordFragments 测试同族）。
+        std::vector<AltiumStepPoint> deep;
+        for (double z = -4.0; z <= -2.0; z += 0.1) {
+            deep.push_back({0.1, 0.0, z});
+        }
+        deep.push_back({0.9, 0.0, -1.5});      // 同一 XY，跨 0.17mm 两层 → 柱
+        deep.push_back({0.9, 0.0, -1.33});
+        for (double z = -0.5; z <= -0.4; z += 0.1) {
+            appendLeg(deep, 0.0, 0.0, 0.8, z, z, 16);
+        }
+        appendLeg(deep, 0.0, 0.0, 5.0, 0.0, 3.0, 32);
+        const auto grown = AltiumStepSeating::computeSeat(deep, holes);
+        QVERIFY(grown.valid);
+        QVERIFY(qAbs(grown.seat - (-0.5)) < 1e-6);
+    }
+
     void testComputeSeat_sparseChordFragmentsBelowPlaneIgnored() {
         // 稀疏 BREP：凸缘弦的孤立碎片（间距 > 分组阈值）偏出孔空腔，但单点
         // 凸包居中即装进孔空腔——其垂直柱跨多个切片（有竖向延伸），是一根柱状的
