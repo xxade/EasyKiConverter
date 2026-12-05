@@ -580,6 +580,29 @@ private slots:
         QVERIFY(!align.warning.isEmpty());
     }
 
+    void testComputeXYDelta_mirrorTieIndependentOfHoleOrder() {
+        // 2 脚 (0.5,1.5)/(3.5,1.5) 对 4 孔方图案 (0,0)/(3,0)/(0,3)/(3,3)：
+        // δ=(−0.5,−1.5) 与 (−0.5,+1.5) 在 tight/残差/归一化/|δ| 上逐位相同——
+        // 镜像等长的真并列。择优必须给出与孔书写顺序无关的确定结果（字典序
+        // 取 y 小的那个），而不是跟随库中 pad 的排列翻转。
+        std::vector<AltiumStepPoint> points;
+        appendLeg(points, 0.5, 1.5, 0.2, -4.0, -0.6);
+        appendLeg(points, 3.5, 1.5, 0.2, -4.0, -0.6);
+        const std::vector<AltiumSeatingHole> orderA{
+            circleHole(0.0, 0.0, 0.5), circleHole(3.0, 0.0, 0.5),
+            circleHole(0.0, 3.0, 0.5), circleHole(3.0, 3.0, 0.5)};
+        const std::vector<AltiumSeatingHole> orderB{
+            circleHole(0.0, 3.0, 0.5), circleHole(3.0, 3.0, 0.5),
+            circleHole(0.0, 0.0, 0.5), circleHole(3.0, 0.0, 0.5)};
+        const auto a = AltiumStepSeating::computeXYDelta(points, orderA);
+        const auto b = AltiumStepSeating::computeXYDelta(points, orderB);
+        QVERIFY(qAbs(a.delta.x() - (-0.5)) < 1e-6);
+        QVERIFY(qAbs(a.delta.y() - (-1.5)) < 1e-6);
+        QVERIFY(qAbs(b.delta.x() - a.delta.x()) < 1e-9);
+        QVERIFY(qAbs(b.delta.y() - a.delta.y()) < 1e-9);
+        QVERIFY(a.legsPlaced == 2 && b.legsPlaced == 2);
+    }
+
     void testComputeXYDelta_symmetricPatternAxisOffsetMedianCandidate() {
         // PJ-313 式错位：脚 x 统一偏 −0.35（孔 x 图案不对称）、y 绕中心对称偏
         // ±0.27——{孔 − 脚} 候选里没有只对齐 x 分轴的平移；最近孔向量的分量

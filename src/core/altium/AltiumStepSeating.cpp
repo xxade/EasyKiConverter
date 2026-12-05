@@ -1210,8 +1210,22 @@ AltiumXYAlign alignLegsToHoles(const std::vector<Leg>& legs, const std::vector<A
             double nearestDist = std::numeric_limits<double>::max();
             for (const AltiumSeatingHole& hole : holes) {
                 const double d = holeAxisDistance(leg.centroid, hole);
-                if (d < nearestDist) {
-                    nearestDist = d;
+                // 等距“最近孔”（对称脚对上下两排孔距离相同）按规范键选择（孔心 x、
+                // 再 y、再半长），不取焊盘书写顺序——否则中位数候选随源库变化。
+                const bool closer = d < nearestDist - 1e-9;
+                const bool tied = std::abs(d - nearestDist) <= 1e-9 && nearest != nullptr;
+                bool take = closer;
+                if (tied) {
+                    if (hole.center.x() != nearest->center.x()) {
+                        take = hole.center.x() < nearest->center.x();
+                    } else if (hole.center.y() != nearest->center.y()) {
+                        take = hole.center.y() < nearest->center.y();
+                    } else {
+                        take = hole.segmentHalfLength > nearest->segmentHalfLength;
+                    }
+                }
+                if (take) {
+                    nearestDist = std::min(d, nearestDist);
                     nearest = &hole;
                 }
             }
@@ -1270,7 +1284,17 @@ AltiumXYAlign alignLegsToHoles(const std::vector<Leg>& legs, const std::vector<A
             // 才是 authoring（滑向窄脚对中的那个几何上是歪的：本体跟着偏）。
             return a.qualityValue.meanNormalizedCenter < b.qualityValue.meanNormalizedCenter;
         }
-        return a.norm < b.norm;
+        if (a.norm != b.norm) {
+            return a.norm < b.norm;
+        }
+        // 完全平手（镜像对称图案：两个等长平移对 tight/残差/归一化/|δ| 全部相同，
+        // hypot 逐位相等）→ 按 δ 分量字典序收尾：结果只由几何决定，不再取决于
+        // 候选的加入顺序——而加入顺序来自库中焊盘的书写顺序，换一家画同图案的
+        // 封装就会翻转选择。两解在图案上等价，取确定者即可，不存在更“对”的那个。
+        if (a.delta.x() != b.delta.x()) {
+            return a.delta.x() < b.delta.x();
+        }
+        return a.delta.y() < b.delta.y();
     };
     std::vector<scoredCandidate> scored;
     scored.reserve(candidates.size() + 1);
