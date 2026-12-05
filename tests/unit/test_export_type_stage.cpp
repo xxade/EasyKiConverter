@@ -1136,6 +1136,106 @@ private slots:
 
     }
 
+    /**
+     * @brief Altium 去重的三重正确性：唯一性键必须与导出同一 Latin-1 折算
+     *        （U+2212 与 ASCII '-' 折算后同名 → 必须按同键处理，否则库里出现
+     *        两条 toAltiumLatin1 后同名的记录）；改名/合并日志与改名后缀用的
+     *        编号必须与 footprintList 平行（collectedIds 含“只有符号没有封装”
+     *        的元件，直接按下标取会错位）；真实名撞上既往改名结果时也要改名。
+     */
+    void altiumFootprintDedupFoldsKeyAndKeepsIdsAligned() {
+        QTemporaryDir outputDir;
+        QTemporaryDir cacheDir;
+        QVERIFY(outputDir.isValid());
+        QVERIFY(cacheDir.isValid());
+
+        ComponentCacheService* cache = ComponentCacheService::instance();
+        ScopedCacheDir scopedCache(QFileInfo(cacheDir.path()).canonicalFilePath());
+        QVERIFY2(scopedCache.activated(), qPrintable(QStringLiteral("测试缓存目录被拒: %1").arg(scopedCache.rejectReason())));
+        scopedCache.clearTestCache();
+        cache->saveModel3D(QStringLiteral("model-a"),
+                           QByteArrayLiteral("ISO-10303-21;\nDATA;\nMODEL-A;\nENDSEC;\nEND-ISO-10303-21;\n"),
+                           QStringLiteral("step"));
+        cache->saveModel3D(QStringLiteral("model-b"),
+                           QByteArrayLiteral("ISO-10303-21;\nDATA;\nMODEL-B;\nENDSEC;\nEND-ISO-10303-21;\n"),
+                           QStringLiteral("step"));
+        // prepare() при отсутствии OBJ ищет WRL в кэше — без него уйдёт в сеть (вешает тест).
+        const QByteArray wrlData = QByteArrayLiteral(
+            "#VRML V2.0 utf8\n"
+            "Shape { geometry IndexedFaceSet { coord Coordinate { point [0 0 0, 1 0 0, 0 1 0] } "
+            "coordIndex [0 1 2 -1] } }\n");
+        cache->saveModel3D(QStringLiteral("model-a"), wrlData, QStringLiteral("wrl"));
+        cache->saveModel3D(QStringLiteral("model-b"), wrlData, QStringLiteral("wrl"));
+
+        QMap<QString, QSharedPointer<ComponentData>> cachedData;
+        // C_FP1：名 “R−1”（U+2212），model-a —— 首见，保留。
+        auto first = makeFootprintComponent(QStringLiteral("C_FP1"), QStringLiteral("R\u22121"),
+                                            QStringLiteral("R_MODEL"));
+        {
+            Model3DData model = first->footprintData()->model3D();
+            model.setUuid(QStringLiteral("model-a"));
+            first->footprintData()->setModel3D(model);
+        }
+        cachedData.insert(QStringLiteral("C_FP1"), first);
+        // C_SYM1：只有符号、无封装 —— 进入 collectedIds 但不进 footprintList（错位源）。
+        cachedData.insert(QStringLiteral("C_SYM1"),
+                          makeSymbolComponent(QStringLiteral("C_SYM1"), QStringLiteral("SYM_ONLY")));
+        // C_FP2：名 “R-1”（ASCII），model-a —— 与 C_FP1 折算同键+同校验和 → 合并。
+        auto second = makeFootprintComponent(QStringLiteral("C_FP2"), QStringLiteral("R-1"),
+                                             QStringLiteral("R_MODEL"));
+        {
+            Model3DData model = second->footprintData()->model3D();
+            model.setUuid(QStringLiteral("model-a"));
+            second->footprintData()->setModel3D(model);
+        }
+        cachedData.insert(QStringLiteral("C_FP2"), second);
+        // C_FP3：名 “R-1”，model-b —— 同键异模型 → 改名必须带自己的编号。
+        auto third = makeFootprintComponent(QStringLiteral("C_FP3"), QStringLiteral("R-1"),
+                                            QStringLiteral("R_MODEL"));
+        {
+            Model3DData model = third->footprintData()->model3D();
+            model.setUuid(QStringLiteral("model-b"));
+            third->footprintData()->setModel3D(model);
+        }
+        cachedData.insert(QStringLiteral("C_FP3"), third);
+
+        FootprintExportStage stage;
+        ExportOptions options;
+        options.outputPath = outputDir.path();
+        options.libName = QStringLiteral("FoldDedupLib");
+        options.targetFormat = TargetEdaFormat::Altium;
+        options.exportModel3D = true;
+        options.exportModel3DFormat = ExportOptions::MODEL_3D_FORMAT_STEP;
+        options.overwriteExistingFiles = true;
+        stage.setOptions(options);
+
+        QSignalSpy completedSpy(&stage, &FootprintExportStage::completed);
+        stage.start({QStringLiteral("C_FP1"), QStringLiteral("C_SYM1"), QStringLiteral("C_FP2"),
+                     QStringLiteral("C_FP3")},
+                    cachedData);
+        QVERIFY2(completedSpy.wait(3000), "fold/dedup export should complete");
+        // C_SYM1（无封装）按守卫计入 failed——正因如此它不进 collectedIds，
+        // Altium 配置（needsFootprint=true）下两表天然对齐；本测试钉住的是
+        // 折算键合并与改名 id 的正确性。
+        QCOMPARE(completedSpy.at(0).at(0).toInt(), 3);
+        QCOMPARE(completedSpy.at(0).at(1).toInt(), 1);
+
+        AltiumPcbLibReader reader;
+        QVERIFY2(reader.open(outputDir.filePath(QStringLiteral("FoldDedupLib.PcbLib"))),
+                 qPrintable(reader.errorString()));
+        QStringList names;
+        for (const AltiumPcbLibReader::ComponentInfo& info : reader.components()) {
+            names << info.name;
+        }
+        // 两条记录：R−1 与 R-1 折叠后同键同模型合并；R-1(model-b) 改名带自己的 id。
+        QCOMPARE(names.size(), 2);
+        QVERIFY2(names.contains(QStringLiteral("R-1")), names.join(',').toUtf8().constData());
+        QVERIFY2(names.contains(QStringLiteral("R-1_C_FP3")), names.join(',').toUtf8().constData());
+        // 旧缺陷的特征输出（错位 id / 撞键未合并）。
+        QVERIFY2(!names.contains(QStringLiteral("R-1_C_FP2")), names.join(',').toUtf8().constData());
+        QVERIFY2(!names.contains(QStringLiteral("R-1_C_SYM1")), names.join(',').toUtf8().constData());
+    }
+
     // 验证多个符号可以合并写入同一个符号库。
     /**
      * @brief 验证 symbolLibraryExportMergesMultipleComponentsIntoOneLibrary 测试场景。
