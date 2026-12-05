@@ -29,9 +29,6 @@ void AltiumSchPrimitiveRecordWriter::writeRectangle(AltiumBinaryWriter& writer, 
     if (rectangle.lineStyle != 0)
         params["LineStyleExt"] = QString::number(rectangle.lineStyle);
     m_owner.addColorParam(params, "Color", rectangle.color);
-    // Altium 保存矩形时始终写入颜色（黑色为 0）；缺省 Color 会让图元不可见。
-    if (rectangle.color == 0)
-        params["Color"] = "0";
     if (rectangle.areaColor != 0xFFFFFF)
         params["AreaColor"] = QString::number(rectangle.areaColor);
     if (rectangle.isSolid)

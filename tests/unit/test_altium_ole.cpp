@@ -5280,6 +5280,46 @@ private slots:
     }
 
     /**
+     * @brief Color 一律写入，包括 0（黑色）。官方 Altium 库中凡带颜色的记录
+     *        无一例外都带 Color 字段（实测三张标准库共 37/37），而缺省该字段时
+     *        Altium 按记录类型套默认色——黑色图形因此被画成蓝色。测试在模型层
+     *        直写：导出管线会把图形重染为风格色，黑色只可能来自直接构造组件。
+     */
+    void altiumWritesExplicitBlackColor() {
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+
+        AltiumSchComponent component;
+        component.name = QStringLiteral("BLACK_LINE");
+        AltiumSchPolyline black;  // color 默认即 0x000000
+        black.vertices = {QPointF(0, 0), QPointF(10, 0)};
+        component.polylines.append(black);
+        AltiumSchPolyline blue;
+        blue.color = 0x0000FF;
+        blue.vertices = {QPointF(0, 10), QPointF(10, 10)};
+        component.polylines.append(blue);
+
+        AltiumSchLibWriter writer;
+        const QString path = QDir(tempDir.path()).filePath(QStringLiteral("black-line.SchLib"));
+        QVERIFY(writer.write({component}, path));
+
+        AltiumSchLibReader reader;
+        QVERIFY2(reader.open(path), qPrintable(reader.errorString()));
+        QVector<AltiumSchLibReader::Record> records;
+        QVERIFY2(reader.readComponentRecords(0, &records), qPrintable(reader.errorString()));
+        QStringList colors;
+        for (const AltiumSchLibReader::Record& record : records) {
+            if (record.recordType == 6) {  // Polyline
+                colors << record.parameters.value(QStringLiteral("Color"), QStringLiteral("<missing>"));
+            }
+        }
+        QCOMPARE(colors.size(), 2);
+        QVERIFY2(colors.contains(QStringLiteral("0")), qPrintable(colors.join(',')));
+        QVERIFY2(colors.contains(QStringLiteral("255")), qPrintable(colors.join(',')));  // 0x0000FF
+        QVERIFY2(!colors.contains(QStringLiteral("<missing>")), qPrintable(colors.join(',')));
+    }
+
+    /**
      * @brief 不完整来源顺序回退到默认写出，避免丢失图元。
      */
     void incompleteGraphicOrderFallsBackWithoutDroppingGraphics() {
