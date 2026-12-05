@@ -12,6 +12,7 @@
  */
 
 #include "core/altium/AltiumSchSymbolGeometryNormalizer.h"
+#include "core/altium/AltiumSymbolImplementationConverter.h"
 #include "core/altium/AltiumSymbolPinConverter.h"
 #include "core/altium/AltiumSymbolPinTextConverter.h"
 #include "core/altium/ExporterAltiumFootprint.h"
@@ -5255,6 +5256,27 @@ private slots:
             "FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'))\n"
             "ENDSEC;\nDATA;\nENDSEC;\nEND-ISO-10303-21;\n");
         QCOMPARE(ExporterAltiumFootprint::normalizeStepHeader(occt), occt);
+    }
+
+    /**
+     * @brief PCBLIB 实现记录的 MODELNAME 必须与 PcbLib 中写出的封装名同一折算：
+     *        封装名走 toAltiumLatin1（456ed815），实现名此前只 trim——含非
+     *        Latin-1 的封装名会链到库里不存在的记录，符号↔封装断链。折算后
+     *        同名的候选（如 U+2212 与 '-'）也必须去重成一条。
+     */
+    void altiumImplementationLinkFoldsFootprintName() {
+        IR::SymbolComponentIR symbol;
+        symbol.name = QStringLiteral("FOLD_LINK");
+        symbol.footprintNames = {QStringLiteral("R−5%"),      // U+2212 减号
+                                 QStringLiteral("R-5%"),      // ASCII 减号——折算后同名
+                                 QStringLiteral("Клеммa"),    // 西里尔 → '?' 折叠
+                                 QStringLiteral("  ")};       // 空候选被忽略
+        const auto impls = AltiumSymbolImplementationConverter::convert(symbol);
+        QCOMPARE(impls.size(), 2);
+        QCOMPARE(impls.at(0).modelName, QStringLiteral("R-5%"));
+        QCOMPARE(impls.at(0).modelType, QStringLiteral("PCBLIB"));
+        QVERIFY(impls.at(1).modelName.startsWith(QStringLiteral("К")) == false);  // 非 Latin-1 已折叠
+        QCOMPARE(impls.at(1).modelName.length(), 6);
     }
 
     /**
