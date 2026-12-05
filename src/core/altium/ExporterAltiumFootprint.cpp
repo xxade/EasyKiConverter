@@ -948,6 +948,11 @@ void ExporterAltiumFootprint::generateComponentBody(AltiumPcbComponent& componen
                 std::vector<AltiumSmdPadRect> padRects;
                 padRects.reserve(static_cast<std::size_t>(component.pads.size()));
                 for (const auto& pad : component.pads) {
+                    // 只数顶层 SMD 焊盘：底层盘的 sizeTop 常为 0（退化出 0.3mm 假
+                    // 盒），keep-out/多层盘会虚增分母——两者都让“触及比例”失真。
+                    if (pad.layer != AltiumConstants::PCB_LAYER_TOP) {
+                        continue;
+                    }
                     AltiumSmdPadRect rect;
                     rect.center = QPointF(pad.locationX, pad.locationY) * (0.0254 / 10000.0);
                     rect.halfX = pad.sizeTopX * (0.0254 / 10000.0) / 2.0;
@@ -965,13 +970,14 @@ void ExporterAltiumFootprint::generateComponentBody(AltiumPcbComponent& componen
                             smdCheck.padsTouched, smdCheck.padsTotal, smdCheck.altDeg,
                             smdCheck.altTouched, smdCheck.altVariants);
                 }
-                if (!smdCheck.skipped && smdCheck.padsTouched * 2 < smdCheck.padsTotal
-                    && smdCheck.altDeg != 0 && smdCheck.altTouched * 2 >= smdCheck.padsTotal) {
-                    // 只有当“换一个轴向就全对上了”时才开口：那是可证伪的陈述
-                    // （存储的 ROTZ 与焊盘图案不符）。各朝向都对不上的情况保持
-                    // 沉默——底部接触带常常只是壳体塑料缘（一整圈顶点围成环，
-                    // 真正的触点在更高一个平面上落在盘上），顶点采样无法区分“缘”与
-                    // “错位的端子”，报出来是噪声。数字仍留在 [smdchk] 调试行里。
+                // 开口条件与声称严格一致：存在 ΔROTZ 使【全部】焊盘被接触带触及，
+                // 而当前朝向没有全触及——“换一个朝向就全盘对上”是可证伪的陈述。
+                // 旧门是“当前<50% 且替代≥50%”：5/8 这类半对半错的替代也会开口，
+                // 说的却不是这件事；半个都对不上的情况保持沉默——底部接触带
+                // 常常只是壳体塑料缘（一整圈顶点围成环，真触点在更高平面落在盘上），
+                // 顶点采样区分不了“缘”与“错位端子”，报出来是噪声。数字留在 [smdchk]。
+                if (!smdCheck.skipped && smdCheck.padsTotal > 0 && smdCheck.padsTouched < smdCheck.padsTotal
+                    && smdCheck.altDeg != 0 && smdCheck.altTouched == smdCheck.padsTotal) {
                     if (smdCheck.altVariants == 1) {
                         fprintf(stderr, "[warn] %s SMD terminals: %zu/%zu pads touched; ROTZ+%d would "
                                         "touch %zu/%zu (stored model orientation does not match pads)\n",
