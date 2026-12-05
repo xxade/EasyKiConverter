@@ -868,9 +868,10 @@ void ExporterAltiumFootprint::generateComponentBody(AltiumPcbComponent& componen
             if (hasThroughHolePad && !seatingHoles.empty()) {
                 const AltiumXYAlign xyAlign = AltiumStepSeating::computeXYDelta(stepVertices, seatingHoles);
                 if (AltiumStepSeating::debugEnabled()) {
-                    qWarning().noquote() << QString::asprintf("[xy] %s legs=%zu/%zu holes=%zu/%zu",
+                    qWarning().noquote() << QString::asprintf("[xy] %s legs=%zu/%zu holes=%zu/%zu round=%s",
                                            component.name.toLatin1().constData(), xyAlign.legsPlaced,
-                                           xyAlign.legsTotal, xyAlign.holesFilled, xyAlign.holesTotal);
+                                           xyAlign.legsTotal, xyAlign.holesFilled, xyAlign.holesTotal,
+                                           xyAlign.chordRound ? "chord" : "solid");
                 }
                 if (!xyAlign.warning.isEmpty()) {
                     qWarning().noquote() << QString::asprintf("[warn] %s XY: %s", component.name.toLatin1().constData(),

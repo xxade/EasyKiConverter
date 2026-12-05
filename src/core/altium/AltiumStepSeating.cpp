@@ -1505,7 +1505,8 @@ AltiumXYAlign AltiumStepSeating::computeXYDelta(const std::vector<AltiumStepPoin
         return a.legsTotal > b.legsTotal;
     };
     const bool useChords = better(chord, solid);
-    const AltiumXYAlign chosen = useChords ? chord : solid;
+    AltiumXYAlign chosen = useChords ? chord : solid;
+    chosen.chordRound = useChords;  // 报告消费方需要知道脚柱数是否来自弦轮（虚高可能）。
 
     // 调试明细按选中的那一轮重算一遍（两轮都打会翻倍且互相矛盾）。
     if (debug) {
