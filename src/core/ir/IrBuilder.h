@@ -125,8 +125,12 @@ inline SymbolComponentIR toSymbolIR(const SymbolData& data) {
             // rotation 字段也可能反转，因此只有几何推导可靠；解析失败时回退 rotation。
             // EasyEDA 画布 Y 轴向下：Δy 正为视觉朝下，Δx 正为视觉朝右。
             pir.direction = EasyedaPinTypeMap::toPinDirection(pin.settings.rotation);
+            // SVG 允许逗号或空白分隔参数（`M 10,20`）——只认空白的旧正则会把
+            // `M x,y` 的 y 当缺失补 0，起点静默错位；若错位后仍离锚点 ≤1px，
+            // 方向就按错的几何算（比回退 rotation 更糟）。放宽为 [,空白] 分隔。
             static const QRegularExpression stubCommand(
-                QStringLiteral("([MmLlHhVv])((?:\\s*-?\\d+(?:\\.\\d+)?){1,2})"));  // stub 命令与数值。
+                QStringLiteral("([MmLlHhVv])((?:[,\\s]*-?(?:\\d+\\.?\\d*|\\.\\d+)){1,2})"));  // stub 命令与数值。
+            static const QRegularExpression stubArgSeparator(QStringLiteral("[,\\s]+"));  // 参数分隔符。
             QPointF stubStartPoint;  // stub 起始端点。
             QPointF stubCursor;  // stub 当前端点。
             bool hasStubStart = false;  // stub 起始端点是否解析成功。
@@ -136,7 +140,7 @@ inline SymbolComponentIR toSymbolIR(const SymbolData& data) {
                 const QChar command = match.captured(1).at(0);  // stub 命令字母。
                 const bool relative = command.isLower();  // 命令是否为相对坐标。
                 const QStringList stubArgs =
-                    match.captured(2).trimmed().split(QStringLiteral(" "), Qt::SkipEmptyParts);  // stub 数值参数。
+                    match.captured(2).trimmed().split(stubArgSeparator, Qt::SkipEmptyParts);  // stub 数值参数。
                 double arg1 = stubArgs.value(0).toDouble();  // 第一个数值参数。
                 double arg2 = stubArgs.size() > 1 ? stubArgs.value(1).toDouble() : 0.0;  // 第二个数值参数（M/L 使用）。
                 if (command == QLatin1Char('M') || command == QLatin1Char('m')) {

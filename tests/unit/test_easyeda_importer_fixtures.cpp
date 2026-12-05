@@ -986,6 +986,35 @@ private slots:
         QVERIFY2(!hasBodyRecord, "无模型时不应生成 ComponentBody，轮廓须留在输出");
     }
 
+    /**
+     * @brief stub 路径的 SVG 逗号分隔（`M 0,20 h -14`）必须与空白分隔解析出同一
+     *        方向。旧正则只认空白：`M 0,20` 的 y 被当缺失补 0，起点错位后整段
+     *        几何失效回退 rotation——rotation 若与绘制方向相反（本用例 270），
+     *        方向就是错的。修复后按几何：尖端在锚点、body 在 (-14,20) → Right。
+     */
+    void testSymbolStubPathCommaSeparatedParsesLikeSpaces() {
+        SymbolData data;
+        SymbolPin pin1{};
+        pin1.settings.posX = 0;
+        pin1.settings.posY = 20;
+        pin1.settings.rotation = 270;  // 与绘制方向相反的 authoring，几何必须赢
+        pin1.settings.spicePinNumber = QStringLiteral("1");
+        pin1.pinPath.path = QStringLiteral("M 0,20 h -14");
+        data.addPin(pin1);
+        SymbolPin pin2{};
+        pin2.settings.posX = 0;
+        pin2.settings.posY = -20;
+        pin2.settings.rotation = 90;
+        pin2.settings.spicePinNumber = QStringLiteral("2");
+        pin2.pinPath.path = QStringLiteral("M0,-20h14");  // 无空格紧写法
+        data.addPin(pin2);
+
+        const IR::SymbolComponentIR ir = IR::toSymbolIR(data);
+        QCOMPARE(ir.pins.size(), 2);
+        QCOMPARE(ir.pins.at(0).direction, IR::PinDirection::Right);
+        QCOMPARE(ir.pins.at(1).direction, IR::PinDirection::Left);
+    }
+
     // 验证几何规范化器接受不同类型的空白分隔符。
     /**
      * @brief 验证 testGeometryNormalizerAcceptsAllWhitespaceSeparators 测试场景。
