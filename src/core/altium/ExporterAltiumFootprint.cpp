@@ -10,7 +10,6 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QDebug>
-#include <QHash>
 #include <QRegularExpression>
 #include <algorithm>
 #include <cmath>
@@ -682,98 +681,51 @@ void ExporterAltiumFootprint::centerComponent(AltiumPcbComponent& component) {
  */
 static bool stepVertexBounds(const QByteArray& step, double* minX, double* maxX, double* minY, double* maxY,
                              double* minZ, double* maxZ, double* legCenterX, double* legCenterY) {
-    constexpr double outlierLimit = 100.0;  // 毫米；超出此值的坐标视为导出器伪影（占位“无限远”点），忽略。
-    struct StepPoint3 {
-        double x;
-        double y;
-        double z;
-    };  // STEP 点坐标（毫米）。
-
-    // 实体实例：'#编号 = CARTESIAN_POINT('名称', (x, y, z))'。引用两侧空格可有可无
-    // （紧凑 AP214 写成 `#26=CARTESIAN_POINT('',(-5.315E0,...))`）；放宽是严格超集，
-    // 带空格的写法照常命中。名称位置接受引号串或 ISO 10303-21 的空名 `$`
-    // （`#5=CARTESIAN_POINT($,(...))`，合法导出器会写）——此前只认引号串，
-    // 带 `$` 的整份模型解析为 0 顶点，放置/seating/告警整条链被静默跳过。
-    // 坐标用 toDouble，天然支持 `E0` 科学计数。
-    static const QRegularExpression cpRe(QStringLiteral("#(\\d+)\\s*=\\s*CARTESIAN_POINT\\s*\\(\\s*(?:'[^']*'|\\$)\\s*,\\s*\\(([^)]*)\\)"));
-    QHash<int, StepPoint3> points;  // 实体编号 → 坐标。
-    auto cpIt = cpRe.globalMatch(QString::fromLatin1(step));
-    while (cpIt.hasNext()) {
-        const auto match = cpIt.next();
-        const QStringList parts = match.captured(2).split(QStringLiteral(","));
-        if (parts.size() < 3)
-            continue;
-        bool okX = false, okY = false, okZ = false;  // 坐标数值解析是否成功。
-        const double x = parts.at(0).trimmed().toDouble(&okX);
-        const double y = parts.at(1).trimmed().toDouble(&okY);
-        const double z = parts.at(2).trimmed().toDouble(&okZ);
-        if (okX && okY && okZ)
-            points.insert(match.captured(1).toInt(), {x, y, z});
+    // 唯一解析内核：AltiumStepSeating::parseStepVertices（VERTEX_POINT→
+    // CARTESIAN_POINT 映射、outlier 过滤、空格与 `$` 空名无关、悬空引用跳过）。
+    // 此处此前维护同一语法的第二份拷贝——两个解析器对“同一个模型”的畸形输入
+    // 给出过不同几何（悬空引用代 (0,0,0) 就是一例），合并为单一实现。
+    const std::vector<AltiumStepPoint> vertices = AltiumStepSeating::parseStepVertices(step);
+    if (vertices.empty()) {
+        return false;
     }
-
-    // 顶点实例：'#编号 = VERTEX_POINT('名称', #坐标编号)'（空格同上可有可无，
-    // 名称同样接受 `$` 空名）。
-    static const QRegularExpression vpRe(QStringLiteral("#\\d+\\s*=\\s*VERTEX_POINT\\s*\\(\\s*(?:'[^']*'|\\$)\\s*,\\s*#(\\d+)"));
-    double loX = 0.0, hiX = 0.0;  // X 上下界。
-    double loY = 0.0, hiY = 0.0;  // Y 上下界。
-    double loZ = 0.0, hiZ = 0.0;  // Z 上下界。
-    bool found = false;  // 是否提取到有效顶点。
-    QVector<StepPoint3> vertices;  // 有效几何顶点（用于最低点中心计算）。
-    auto vpIt = vpRe.globalMatch(QString::fromLatin1(step));
-    while (vpIt.hasNext()) {
-        const auto match = vpIt.next();
-        const auto it = points.find(match.captured(1).toInt());
-        if (it == points.end()) {
-            continue;  // 悬空引用跳过，不虚构 (0,0,0)——与 AltiumStepSeating::parseStepVertices
-                       // 同一语义：两个解析器对畸形输入必须给出一致的几何，否则包围盒
-                       // 与 seating 描述的不是同一个模型（伪造的原点还会拉偏包围盒）。
-        }
-        const StepPoint3& point = it.value();
-        if (qAbs(point.x) > outlierLimit || qAbs(point.y) > outlierLimit || qAbs(point.z) > outlierLimit)
-            continue;  // 伪影点不参与包围盒。
-        vertices.append(point);
-        if (!found) {
-            loX = hiX = point.x;
-            loY = hiY = point.y;
-            loZ = hiZ = point.z;
-            found = true;
-        } else {
-            loX = qMin(loX, point.x);
-            hiX = qMax(hiX, point.x);
-            loY = qMin(loY, point.y);
-            hiY = qMax(hiY, point.y);
-            loZ = qMin(loZ, point.z);
-            hiZ = qMax(hiZ, point.z);
-        }
+    double loX = vertices[0].x, hiX = vertices[0].x;
+    double loY = vertices[0].y, hiY = vertices[0].y;
+    double loZ = vertices[0].z, hiZ = vertices[0].z;
+    for (const AltiumStepPoint& point : vertices) {
+        loX = qMin(loX, point.x);
+        hiX = qMax(hiX, point.x);
+        loY = qMin(loY, point.y);
+        hiY = qMax(hiY, point.y);
+        loZ = qMin(loZ, point.z);
+        hiZ = qMax(hiZ, point.z);
     }
-    if (found) {
-        *minX = loX;
-        *maxX = hiX;
-        *minY = loY;
-        *maxY = hiY;
-        *minZ = loZ;
-        *maxZ = hiZ;
-        if (legCenterX && legCenterY) {
-            // 最低顶点（引脚/安装柱尖端，Z 贴近底面） XY 顶点均值中心：通孔元件
-            // 的焊接脚/安装柱应与安装孔对齐。不用包围盒中心——不对称脚图案（信号
-            // 腿加偏置安装腿、脚尖带状）的 bbox 中心偏离真实脚位中心，会把既有
-            // 放置平移 1mm 以上；采样密度偏置（同类引脚 0.5/0.3mm 宽度差）
-            // 造成的脚↔孔整体错位由 seating 阶段的 computeXYDelta 按脚组质心补偿，
-            // 不靠放置规则修正（SMD 分支用网格包围盒中心所以不受影响）。
-            double sumX = 0.0, sumY = 0.0;
-            int count = 0;
-            for (const auto& point : vertices) {
-                if (point.z <= loZ + 0.05) {
-                    sumX += point.x;
-                    sumY += point.y;
-                    ++count;
-                }
+    *minX = loX;
+    *maxX = hiX;
+    *minY = loY;
+    *maxY = hiY;
+    *minZ = loZ;
+    *maxZ = hiZ;
+    if (legCenterX && legCenterY) {
+        // 最低顶点（引脚/安装柱尖端，Z 贴近底面）XY 顶点均值中心：通孔元件
+        // 的焊接脚/安装柱应与安装孔对齐。不用包围盒中心——不对称脚图案（信号
+        // 腿加偏置安装腿、脚尖带状）的 bbox 中心偏离真实脚位中心，会把既有
+        // 放置平移 1mm 以上；采样密度偏置造成的脚↔孔整体错位由 seating 阶段
+        // 的 computeXYDelta 按脚组质心补偿，不靠放置规则修正（SMD 分支用网格
+        // 包围盒中心所以不受影响）。
+        double sumX = 0.0, sumY = 0.0;
+        int count = 0;
+        for (const AltiumStepPoint& point : vertices) {
+            if (point.z <= loZ + 0.05) {
+                sumX += point.x;
+                sumY += point.y;
+                ++count;
             }
-            *legCenterX = count > 0 ? sumX / count : 0.0;
-            *legCenterY = count > 0 ? sumY / count : 0.0;
         }
+        *legCenterX = count > 0 ? sumX / count : 0.0;
+        *legCenterY = count > 0 ? sumY / count : 0.0;
     }
-    return found;
+    return true;
 }
 
 /**
@@ -824,12 +776,10 @@ void ExporterAltiumFootprint::generateComponentBody(AltiumPcbComponent& componen
         // 焊盘平面 authored——引脚/安装柱应穿过板下方。此类元件的高度完全由孔通行
         // seating（下降首触）决定（见下方 lift），不再做本体底面检测。SMD 封装保持
         // 包围盒底面贴板的抬升规则。
-        bool hasThroughHolePad = false;  // 是否含通孔焊盘。
-        double mountDrill = 0.0;  // 最大钻孔直径（毫米）。
+        bool hasThroughHolePad = false;  // 是否含通孔焊盘（钻孔 > 0.2mm）。
         for (const auto& pad : component.pads) {
             if (pad.holeSize > AltiumCoord::mmToRaw(0.2)) {
                 hasThroughHolePad = true;
-                mountDrill = std::max(mountDrill, static_cast<double>(pad.holeSize));
             }
         }
         AltiumPcbComponentBody body;  // 当前模型对应的 ComponentBody 记录。
@@ -893,7 +843,7 @@ void ExporterAltiumFootprint::generateComponentBody(AltiumPcbComponent& componen
                 }
                 return holes;
             };
-            if (mountDrill > 0.0) {
+            if (hasThroughHolePad) {
                 seatingHoles = buildHoles();
             }
             // 平面判定（脚柱识别、下降首触、XY 对位）要求 2×2 投影块完整表达

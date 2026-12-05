@@ -77,6 +77,15 @@ constexpr double outlierLimit = 100.0;
 constexpr double zKeyPrecision = 1000.0;
 
 /**
+ * @brief 中位数（对副本排序；偶数个取中间两个的平均）。
+ */
+double medianValue(std::vector<double> values) {
+    std::sort(values.begin(), values.end());
+    const std::size_t n = values.size();
+    return (values[n / 2] + values[(n - 1) / 2]) / 2.0;
+}
+
+/**
  * @brief 两点距离（毫米）。
  */
 double distance(const QPointF& a, const QPointF& b) {
@@ -406,6 +415,9 @@ bool AltiumStepSeating::outlineFitsHole(const std::vector<QPointF>& outline, con
  *          回退按最小孔径分通道；零孔径回退按最小网格粒度。
  */
 double channelThreshold(const std::vector<AltiumSeatingHole>& holes) {
+    if (holes.empty()) {
+        return 0.1;  // 无孔时按最小网格粒度分通道（调用方本不该传空表）。
+    }
     double minRadius = holes.front().radius;
     double minHoleSpacing = std::numeric_limits<double>::max();
     for (std::size_t i = 0; i < holes.size(); ++i) {
@@ -550,11 +562,6 @@ struct Leg {
  */
 std::vector<Leg> collectLegs(const std::map<double, std::map<std::size_t, std::vector<QPointF>>>& slices,
                              double maxHoleRadius, bool allowChords, bool debug) {
-    const auto median = [](std::vector<double> values) {
-        std::sort(values.begin(), values.end());
-        const std::size_t n = values.size();
-        return (values[n / 2] + values[(n - 1) / 2]) / 2.0;
-    };
 
     struct legFragment {
         QPointF centroid;
@@ -668,7 +675,7 @@ std::vector<Leg> collectLegs(const std::map<double, std::map<std::size_t, std::v
             xs.push_back(centroid.x());
             ys.push_back(centroid.y());
         }
-        const QPointF centroid(median(std::move(xs)), median(std::move(ys)));
+        const QPointF centroid(medianValue(std::move(xs)), medianValue(std::move(ys)));
         double spread = 0.0;
         for (const QPointF& fragmentCentroid : column.centroids) {
             spread = std::max(spread, distance(fragmentCentroid, centroid));
@@ -791,14 +798,6 @@ AltiumSeatingResult AltiumStepSeating::computeSeat(const std::vector<AltiumStepP
             }
         }
     }
-    // 孔图案的凸包：落在它外面的宽碎片不可能是“没对准孔的脚”——那里没有孔可对。
-    std::vector<QPointF> holeCenters;
-    holeCenters.reserve(holes.size());
-    for (const AltiumSeatingHole& hole : holes) {
-        holeCenters.push_back(hole.center);
-    }
-    const std::vector<QPointF> holeHull = convexHull(holeCenters);
-
     // 下降首触（刚体孔通行判定）：元件沿 Z 下降到板面，切片能通过当且仅当
     // 其每个 XY 连通分量的凸包按原始坐标落在某个孔的空腔内——脚与孔按同一
     // origin authored（XY 放置把网格中心对齐封装原点），脚轴线落在孔轴上；
@@ -902,7 +901,7 @@ AltiumSeatingResult AltiumStepSeating::computeSeat(const std::vector<AltiumStepP
                     const bool hangsFree = column->maxZ - column->minZ >= microDeltaMm
                         || column->minZ < -boardThicknessMm
                         || column->axisDist > latchAxisTolerance;
-                    if (hangsFree && !column->solid && !column->atHole
+                    if (hangsFree && !column->atHole
                         && column->maxZ - column->minZ >= 2.0 * boardThicknessMm
                         && column->axisDist > 3.0 * maxHoleRadius) {
                         // 高而窄的塑料带（延伸 ≥ 两倍板厚）且离最近孔超过 3 倍孔半径
@@ -1075,11 +1074,6 @@ AltiumXYAlign alignLegsToHoles(const std::vector<Leg>& legs, const std::vector<A
         return align;
     }
 
-    const auto median = [](std::vector<double> values) {
-        std::sort(values.begin(), values.end());
-        const std::size_t n = values.size();
-        return (values[n / 2] + values[(n - 1) / 2]) / 2.0;
-    };
 
     // 完全二分匹配（Kuhn 增广路）：脚落进孔 = 平移 δ 后脚轴落在孔轴上，容差为
     // 孔半径 − 脚内切半径（横向余量）+ 质心中位数的网格三角化抖动容差 0.15mm
@@ -1132,15 +1126,6 @@ AltiumXYAlign alignLegsToHoles(const std::vector<Leg>& legs, const std::vector<A
             tryLeg(leg, visited);
         }
         return holeOwner;
-    };
-    const auto coverage = [&](const QPointF& delta) {
-        std::size_t matched = 0;
-        for (int owner : matchLegs(delta)) {
-            if (owner != -1) {
-                ++matched;
-            }
-        }
-        return matched;
     };
     // 平移质量：匹配对数、其中“轴心真重合”（残差 ≤ 网格抖动容差）的对数、平均残差。
     // 对数相同的情况下轴心贴合度决定放置对不对——实测一例：δ.y=−3.203 匹配
@@ -1246,7 +1231,7 @@ AltiumXYAlign alignLegsToHoles(const std::vector<Leg>& legs, const std::vector<A
             }
         }
         if (!offsetX.empty()) {
-            addCandidate(QPointF(median(offsetX), median(offsetY)));
+            addCandidate(QPointF(medianValue(offsetX), medianValue(offsetY)));
         }
     }
 
