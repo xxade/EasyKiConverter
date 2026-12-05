@@ -5133,6 +5133,87 @@ private slots:
     }
 
     /**
+     * @brief ISO 10303-21 的合法空名 `$` 必须与引号空名解析出同一几何：
+     *        带顶点的 STEP 分别以 `CARTESIAN_POINT($,(...))` 与
+     *        `CARTESIAN_POINT('',(...))` 写出，两份封装的 ComponentBody 放置
+     *        偏移必须相等且非零——非零证明顶点真的被读到（解析失败时
+     *        meshCenter 退化为 (0,0)、偏移为 0，旧正则对 `$` 文件正是如此）。
+     */
+    void altiumFootprintParsesDollarNamedStep() {
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+
+        // 网格 [2,6]×[2,4]×z[0,3]：中心 (4,3,·)，明显不在模型原点。
+        QByteArray body = "\n#1=CARTESIAN_POINT(%1,(2.0,2.0,0.0));\n"
+                          "#2=CARTESIAN_POINT(%1,(6.0,2.0,0.0));\n"
+                          "#3=CARTESIAN_POINT(%1,(6.0,4.0,3.0));\n"
+                          "#4=CARTESIAN_POINT(%1,(2.0,4.0,3.0));\n"
+                          "#5=VERTEX_POINT(%1,#1);\n#6=VERTEX_POINT(%1,#2);\n"
+                          "#7=VERTEX_POINT(%1,#3);\n#8=VERTEX_POINT(%1,#4);\n"
+                          "ENDSEC;\nEND-ISO-10303-21;\n";
+        QByteArray dollarTemplate = body;
+        dollarTemplate.replace("%1", "$");
+        QByteArray quotedTemplate = body;
+        quotedTemplate.replace("%1", "''");
+        const QByteArray dollar = QByteArrayLiteral("ISO-10303-21;\nDATA;") + dollarTemplate;
+        const QByteArray quoted = QByteArrayLiteral("ISO-10303-21;\nDATA;") + quotedTemplate;
+
+        const auto makeFootprint = [](const QString& name, const QByteArray& step) {
+            IR::FootprintComponentIR footprint;
+            footprint.name = name;
+            IR::FootprintPadIR pad;
+            pad.number = QStringLiteral("1");
+            pad.position = QPointF(0.0, 0.0);
+            pad.size = QSizeF(1.0, 1.0);
+            footprint.pads.append(pad);
+            IR::Model3DIR model;
+            model.setName(name + QStringLiteral(".step"));
+            model.setStepData(step);
+            footprint.models3d.append(model);
+            return footprint;
+        };
+        IR::FootprintComponentIR dollarFp = makeFootprint(QStringLiteral("STEP_DOLLAR"), dollar);
+        IR::FootprintComponentIR quotedFp = makeFootprint(QStringLiteral("STEP_QUOTED"), quoted);
+
+        const QString pcbPath = QDir(tempDir.path()).filePath(QStringLiteral("dollar-step.PcbLib"));
+        ExporterAltiumFootprint exporter;
+        QVERIFY(exporter.exportFootprintLibrary({dollarFp, quotedFp}, QStringLiteral("dollar-step"), pcbPath));
+
+        AltiumPcbLibReader reader;
+        QVERIFY2(reader.open(pcbPath), qPrintable(reader.errorString()));
+        QMap<QString, QMap<QString, QString>> bodyParams;
+        for (const QString& fp : {QStringLiteral("STEP_DOLLAR"), QStringLiteral("STEP_QUOTED")}) {
+            QVector<AltiumPcbLibReader::PrimitiveRecord> objects;
+            QVERIFY2(reader.readFootprintObjects(fp, &objects), qPrintable(reader.errorString()));
+            for (const auto& object : objects) {
+                if (object.objectId == AltiumConstants::PCB_OBJECT_COMPONENT_BODY) {
+                    bodyParams.insert(fp, object.componentBody.parameters);
+                }
+            }
+        }
+        QVERIFY(bodyParams.contains(QStringLiteral("STEP_DOLLAR")));
+        QVERIFY(bodyParams.contains(QStringLiteral("STEP_QUOTED")));
+        const QMap<QString, QString>& dollarBody = bodyParams.value(QStringLiteral("STEP_DOLLAR"));
+        const QMap<QString, QString>& quotedBody = bodyParams.value(QStringLiteral("STEP_QUOTED"));
+        // 两种写法的放置偏移一致。
+        QCOMPARE(dollarBody.value(QStringLiteral("MODEL.2D.X")),
+                 quotedBody.value(QStringLiteral("MODEL.2D.X")));
+        QCOMPARE(dollarBody.value(QStringLiteral("MODEL.2D.Y")),
+                 quotedBody.value(QStringLiteral("MODEL.2D.Y")));
+        // 且非零：XY = −meshCenter = (−4,−3)mm（对称单焊盘 → padOffset=0）。
+        const auto expectedMil = [](double millimeters) {
+            QString s = QString::number(AltiumCoord::mmToRaw(millimeters) / 10000.0, 'f', 4);
+            while (s.endsWith('0'))
+                s.chop(1);
+            if (s.endsWith('.'))
+                s.chop(1);
+            return s + QStringLiteral("mil");
+        };
+        QVERIFY2(dollarBody.value(QStringLiteral("MODEL.2D.X")) != expectedMil(0.0),
+                 "顶点未被解析：偏移退化为 0");
+    }
+
+    /**
      * @brief 不完整来源顺序回退到默认写出，避免丢失图元。
      */
     void incompleteGraphicOrderFallsBackWithoutDroppingGraphics() {

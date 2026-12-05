@@ -110,11 +110,13 @@ std::vector<AltiumStepPoint> AltiumStepSeating::parseStepVertices(const QByteArr
     // 实体引用两侧的空格可有可无：OCCT/SolidWorks 导出写成 `#1 = CARTESIAN_POINT (...)`，
     // 紧凑 AP214 导出写成 `#26=CARTESIAN_POINT('',(-5.315E0,...))`。放宽到 \s*=\s* 是
     // 严格超集——带空格的写法照常命中，不带空格的（此前整份模型解析为 0 顶点、
-    // seating 与 XY 对位全被跳过、元件按 DZ=0 乱坐）现在也能解析。
+    // seating 与 XY 对位全被跳过、元件按 DZ=0 乱坐）现在也能解析。名称位置同样
+    // 接受 ISO 10303-21 的空名 `$`（`#5=CARTESIAN_POINT($,(...))`），与导出器侧
+    // stepVertexBounds 保持同一张网——两个解析器必须认同一份文件。
     static const QRegularExpression cpRe(
-        QStringLiteral("#(\\d+)\\s*=\\s*CARTESIAN_POINT\\s*\\(\\s*'[^']*'\\s*,\\s*\\(([^)]*)\\)"));
+        QStringLiteral("#(\\d+)\\s*=\\s*CARTESIAN_POINT\\s*\\(\\s*(?:'[^']*'|\\$)\\s*,\\s*\\(([^)]*)\\)"));
     static const QRegularExpression vpRe(
-        QStringLiteral("#\\d+\\s*=\\s*VERTEX_POINT\\s*\\(\\s*'[^']*'\\s*,\\s*#(\\d+)"));
+        QStringLiteral("#\\d+\\s*=\\s*VERTEX_POINT\\s*\\(\\s*(?:'[^']*'|\\$)\\s*,\\s*#(\\d+)"));
 
     struct StepPoint3 {
         double x;

@@ -123,6 +123,19 @@ private slots:
         QCOMPARE(vertices.size(), 0u);
     }
 
+    void testParseStepVertices_dollarNullName() {
+        // ISO 10303-21 允许空名 `$`（#5=CARTESIAN_POINT($,(...))）——此前只认引号串,
+        // 带 `$` 的整份模型解析为 0 顶点，seating/XY 对位/放置偏移整条链静默跳过。
+        QByteArray step = "#1 = CARTESIAN_POINT($,(1.0, 2.0, 3.0));\n"
+                          "#2 = CARTESIAN_POINT('',(-4.5, 0.25, 12.75));\n"
+                          "#3 = VERTEX_POINT($,#1);\n"
+                          "#4 = VERTEX_POINT('',#2);\n";
+        const auto vertices = AltiumStepSeating::parseStepVertices(step);
+        QCOMPARE(vertices.size(), 2u);
+        QCOMPARE(vertices[0].x, 1.0);
+        QCOMPARE(vertices[1].z, 12.75);
+    }
+
     void testConvexHull_squareWithInterior() {
         std::vector<QPointF> points = {{0, 0}, {10, 0}, {10, 10}, {0, 10}, {5, 5}, {3, 4}, {9, 1}};
         const auto hull = AltiumStepSeating::convexHull(points);

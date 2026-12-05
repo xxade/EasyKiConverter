@@ -690,8 +690,11 @@ static bool stepVertexBounds(const QByteArray& step, double* minX, double* maxX,
 
     // 实体实例：'#编号 = CARTESIAN_POINT('名称', (x, y, z))'。引用两侧空格可有可无
     // （紧凑 AP214 写成 `#26=CARTESIAN_POINT('',(-5.315E0,...))`）；放宽是严格超集，
-    // 带空格的写法照常命中。坐标用 toDouble，天然支持 `E0` 科学计数。
-    static const QRegularExpression cpRe(QStringLiteral("#(\\d+)\\s*=\\s*CARTESIAN_POINT\\s*\\(\\s*'[^']*'\\s*,\\s*\\(([^)]*)\\)"));
+    // 带空格的写法照常命中。名称位置接受引号串或 ISO 10303-21 的空名 `$`
+    // （`#5=CARTESIAN_POINT($,(...))`，合法导出器会写）——此前只认引号串，
+    // 带 `$` 的整份模型解析为 0 顶点，放置/seating/告警整条链被静默跳过。
+    // 坐标用 toDouble，天然支持 `E0` 科学计数。
+    static const QRegularExpression cpRe(QStringLiteral("#(\\d+)\\s*=\\s*CARTESIAN_POINT\\s*\\(\\s*(?:'[^']*'|\\$)\\s*,\\s*\\(([^)]*)\\)"));
     QHash<int, StepPoint3> points;  // 实体编号 → 坐标。
     auto cpIt = cpRe.globalMatch(QString::fromLatin1(step));
     while (cpIt.hasNext()) {
@@ -707,8 +710,9 @@ static bool stepVertexBounds(const QByteArray& step, double* minX, double* maxX,
             points.insert(match.captured(1).toInt(), {x, y, z});
     }
 
-    // 顶点实例：'#编号 = VERTEX_POINT('名称', #坐标编号)'（空格同上，可有可无）。
-    static const QRegularExpression vpRe(QStringLiteral("#\\d+\\s*=\\s*VERTEX_POINT\\s*\\(\\s*'[^']*'\\s*,\\s*#(\\d+)"));
+    // 顶点实例：'#编号 = VERTEX_POINT('名称', #坐标编号)'（空格同上可有可无，
+    // 名称同样接受 `$` 空名）。
+    static const QRegularExpression vpRe(QStringLiteral("#\\d+\\s*=\\s*VERTEX_POINT\\s*\\(\\s*(?:'[^']*'|\\$)\\s*,\\s*#(\\d+)"));
     double loX = 0.0, hiX = 0.0;  // X 上下界。
     double loY = 0.0, hiY = 0.0;  // Y 上下界。
     double loZ = 0.0, hiZ = 0.0;  // Z 上下界。
@@ -717,7 +721,13 @@ static bool stepVertexBounds(const QByteArray& step, double* minX, double* maxX,
     auto vpIt = vpRe.globalMatch(QString::fromLatin1(step));
     while (vpIt.hasNext()) {
         const auto match = vpIt.next();
-        const auto point = points.value(match.captured(1).toInt(), {0.0, 0.0, 0.0});
+        const auto it = points.find(match.captured(1).toInt());
+        if (it == points.end()) {
+            continue;  // 悬空引用跳过，不虚构 (0,0,0)——与 AltiumStepSeating::parseStepVertices
+                       // 同一语义：两个解析器对畸形输入必须给出一致的几何，否则包围盒
+                       // 与 seating 描述的不是同一个模型（伪造的原点还会拉偏包围盒）。
+        }
+        const StepPoint3& point = it.value();
         if (qAbs(point.x) > outlierLimit || qAbs(point.y) > outlierLimit || qAbs(point.z) > outlierLimit)
             continue;  // 伪影点不参与包围盒。
         vertices.append(point);
