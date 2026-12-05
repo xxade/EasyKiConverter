@@ -112,6 +112,48 @@ private:
     int m_maxStartedWorkers = 0;
 };
 
+
+namespace {
+
+/**
+ * @brief 把进程级 ComponentCacheService 临时改指到测试目录，作用域退出时恢复。
+ * @details 裸 setCacheDir 有两个隐患：返回值被忽略——若临时路径被 CacheSafety
+ *          校验拒绝，紧随的 clearAllCache() 会打在真实缓存目录上；测试中途
+ *          断言失败则改指泄漏给后续用例（QTemporaryDir 析构后单例悬在不存在
+ *          的目录）。RAII 包装让恢复在任意栈展开时发生；改指未成功时
+ *          activated() 为 false，调用方立即跳过用例，不碰原目录。
+ */
+class ScopedCacheDir {
+public:
+    explicit ScopedCacheDir(const QString& path)
+        : cache(ComponentCacheService::instance()), previousDir(cache->cacheDir()) {
+        ok = cache->setCacheDir(path, false, &reason);
+    }
+    ~ScopedCacheDir() {
+        if (ok) {
+            cache->setCacheDir(previousDir);
+        }
+    }
+    ScopedCacheDir(const ScopedCacheDir&) = delete;
+    ScopedCacheDir& operator=(const ScopedCacheDir&) = delete;
+
+    bool activated() const { return ok; }
+    QString rejectReason() const { return reason; }
+    void clearTestCache() {
+        if (ok) {
+            cache->clearAllCache();
+        }
+    }
+
+private:
+    ComponentCacheService* cache;
+    QString previousDir;
+    QString reason;
+    bool ok = false;
+};
+
+}  // namespace
+
 class TestExportTypeStage : public QObject {
     Q_OBJECT
 
@@ -146,9 +188,11 @@ private slots:
         // cache：测试使用的缓存或元器件对象。
         ComponentCacheService* cache = ComponentCacheService::instance();
         // previousCacheDir：测试使用的文件系统路径。
-        const QString previousCacheDir = cache->cacheDir();
-        cache->setCacheDir(cacheDir.path());
-        cache->clearAllCache();
+        // macOS 上 QTemporaryDir 给出经 /var→/private/var 符号链接的路径，
+        // CacheSafety 拒绝含符号链接分量的目录——先规范化。
+        ScopedCacheDir scopedCache(QFileInfo(cacheDir.path()).canonicalFilePath());
+        QVERIFY2(scopedCache.activated(), qPrintable(QStringLiteral("测试缓存目录被拒: %1").arg(scopedCache.rejectReason())));
+        scopedCache.clearTestCache();
 
         // metadata：测试使用的文本或数据内容。
         ComponentData metadata;
@@ -189,7 +233,6 @@ private slots:
                                      QStringLiteral("C45001_preview_1.png");
         QVERIFY(QFileInfo::exists(exportedPath));
 
-        cache->setCacheDir(previousCacheDir);
     }
 
     // 验证每个组件都能收到开始和完成状态。
@@ -598,9 +641,11 @@ private slots:
         // cache：测试使用的缓存或元器件对象。
         ComponentCacheService* cache = ComponentCacheService::instance();
         // previousCacheDir：测试使用的文件系统路径。
-        const QString previousCacheDir = cache->cacheDir();
-        cache->setCacheDir(cacheDir.path());
-        cache->clearAllCache();
+        // macOS 上 QTemporaryDir 给出经 /var→/private/var 符号链接的路径，
+        // CacheSafety 拒绝含符号链接分量的目录——先规范化。
+        ScopedCacheDir scopedCache(QFileInfo(cacheDir.path()).canonicalFilePath());
+        QVERIFY2(scopedCache.activated(), qPrintable(QStringLiteral("测试缓存目录被拒: %1").arg(scopedCache.rejectReason())));
+        scopedCache.clearTestCache();
 
         // componentId：测试使用的元器件标识或名称。
         const QString componentId = QStringLiteral("C12345");
@@ -656,7 +701,6 @@ private slots:
         QCOMPARE(modelStatus.status, ExportItemStatus::Status::Success);
         QVERIFY(QFileInfo::exists(outputDir.filePath(QStringLiteral("CachedAltium.PcbLib"))));
 
-        cache->setCacheDir(previousCacheDir);
     }
 
     // 验证 Altium 封装阶段会缓存预加载的 STEP 模型。
@@ -674,9 +718,11 @@ private slots:
         // cache：测试使用的缓存或元器件对象。
         ComponentCacheService* cache = ComponentCacheService::instance();
         // previousCacheDir：测试使用的文件系统路径。
-        const QString previousCacheDir = cache->cacheDir();
-        cache->setCacheDir(cacheDir.path());
-        cache->clearAllCache();
+        // macOS 上 QTemporaryDir 给出经 /var→/private/var 符号链接的路径，
+        // CacheSafety 拒绝含符号链接分量的目录——先规范化。
+        ScopedCacheDir scopedCache(QFileInfo(cacheDir.path()).canonicalFilePath());
+        QVERIFY2(scopedCache.activated(), qPrintable(QStringLiteral("测试缓存目录被拒: %1").arg(scopedCache.rejectReason())));
+        scopedCache.clearTestCache();
 
         // componentId：测试使用的元器件标识或名称。
         const QString componentId = QStringLiteral("C12348");
@@ -721,7 +767,6 @@ private slots:
         QCOMPARE(cache->loadModel3D(modelUuid, QStringLiteral("step")), stepData);
         QCOMPARE(cache->loadModel3D(modelUuid, QStringLiteral("obj")), objData);
 
-        cache->setCacheDir(previousCacheDir);
     }
 
     // 验证预加载的有效 OBJ 会写入公共三维缓存。
@@ -739,9 +784,11 @@ private slots:
         // cache：测试使用的缓存或元器件对象。
         ComponentCacheService* cache = ComponentCacheService::instance();
         // previousCacheDir：测试使用的文件系统路径。
-        const QString previousCacheDir = cache->cacheDir();
-        cache->setCacheDir(cacheDir.path());
-        cache->clearAllCache();
+        // macOS 上 QTemporaryDir 给出经 /var→/private/var 符号链接的路径，
+        // CacheSafety 拒绝含符号链接分量的目录——先规范化。
+        ScopedCacheDir scopedCache(QFileInfo(cacheDir.path()).canonicalFilePath());
+        QVERIFY2(scopedCache.activated(), qPrintable(QStringLiteral("测试缓存目录被拒: %1").arg(scopedCache.rejectReason())));
+        scopedCache.clearTestCache();
 
         // componentId：测试使用的元器件标识或名称。
         const QString componentId = QStringLiteral("C12346");
@@ -777,7 +824,6 @@ private slots:
         QVERIFY(completedSpy.at(0).at(1).toBool());
         QCOMPARE(cache->loadModel3D(modelUuid, QStringLiteral("obj")), objData);
 
-        cache->setCacheDir(previousCacheDir);
     }
 
     // 验证缓存清空后已排队的三维导出任务不会重新写入旧模型。
@@ -795,9 +841,11 @@ private slots:
         // cache：测试使用的缓存或元器件对象。
         ComponentCacheService* cache = ComponentCacheService::instance();
         // previousCacheDir：测试使用的文件系统路径。
-        const QString previousCacheDir = cache->cacheDir();
-        cache->setCacheDir(cacheDir.path());
-        cache->clearAllCache();
+        // macOS 上 QTemporaryDir 给出经 /var→/private/var 符号链接的路径，
+        // CacheSafety 拒绝含符号链接分量的目录——先规范化。
+        ScopedCacheDir scopedCache(QFileInfo(cacheDir.path()).canonicalFilePath());
+        QVERIFY2(scopedCache.activated(), qPrintable(QStringLiteral("测试缓存目录被拒: %1").arg(scopedCache.rejectReason())));
+        scopedCache.clearTestCache();
 
         // componentId：测试使用的元器件标识或名称。
         const QString componentId = QStringLiteral("C12348");
@@ -834,7 +882,6 @@ private slots:
         QVERIFY(completedSpy.at(0).at(1).toBool());
         QVERIFY(cache->loadModel3D(modelUuid, QStringLiteral("obj")).isEmpty());
 
-        cache->setCacheDir(previousCacheDir);
     }
 
     // 验证预加载的有效 STEP 会被直接导出并写入公共三维缓存。
@@ -852,9 +899,11 @@ private slots:
         // cache：测试使用的缓存或元器件对象。
         ComponentCacheService* cache = ComponentCacheService::instance();
         // previousCacheDir：测试使用的文件系统路径。
-        const QString previousCacheDir = cache->cacheDir();
-        cache->setCacheDir(cacheDir.path());
-        cache->clearAllCache();
+        // macOS 上 QTemporaryDir 给出经 /var→/private/var 符号链接的路径，
+        // CacheSafety 拒绝含符号链接分量的目录——先规范化。
+        ScopedCacheDir scopedCache(QFileInfo(cacheDir.path()).canonicalFilePath());
+        QVERIFY2(scopedCache.activated(), qPrintable(QStringLiteral("测试缓存目录被拒: %1").arg(scopedCache.rejectReason())));
+        scopedCache.clearTestCache();
 
         // componentId：测试使用的元器件标识或名称。
         const QString componentId = QStringLiteral("C12347");
@@ -888,7 +937,6 @@ private slots:
         QVERIFY(completedSpy.at(0).at(1).toBool());
         QCOMPARE(cache->loadModel3D(modelUuid, QStringLiteral("step")), stepData);
 
-        cache->setCacheDir(previousCacheDir);
     }
 
     // 验证 Altium 封装提前失败时仍会结束对应的 3D 统计状态。
@@ -946,9 +994,11 @@ private slots:
 
         // cache：测试使用的缓存或元器件对象。
         ComponentCacheService* cache = ComponentCacheService::instance();
-        const QString previousCacheDir = cache->cacheDir();
-        cache->setCacheDir(cacheDir.path());
-        cache->clearAllCache();
+        // macOS 上 QTemporaryDir 给出经 /var→/private/var 符号链接的路径，
+        // CacheSafety 拒绝含符号链接分量的目录——先规范化。
+        ScopedCacheDir scopedCache(QFileInfo(cacheDir.path()).canonicalFilePath());
+        QVERIFY2(scopedCache.activated(), qPrintable(QStringLiteral("测试缓存目录被拒: %1").arg(scopedCache.rejectReason())));
+        scopedCache.clearTestCache();
 
         // sharedUuid：多个元件共用的三维模型标识。
         const QString sharedUuid = QStringLiteral("shared-step-model");
@@ -1004,7 +1054,6 @@ private slots:
         QCOMPARE(components.size(), 1);
         QCOMPARE(components.at(0).name, QStringLiteral("R0603"));
 
-        cache->setCacheDir(previousCacheDir);
     }
 
     // 验证 Altium 同名但模型不同的重复封装仍会被重命名保留。
@@ -1021,9 +1070,11 @@ private slots:
 
         // cache：测试使用的缓存或元器件对象。
         ComponentCacheService* cache = ComponentCacheService::instance();
-        const QString previousCacheDir = cache->cacheDir();
-        cache->setCacheDir(cacheDir.path());
-        cache->clearAllCache();
+        // macOS 上 QTemporaryDir 给出经 /var→/private/var 符号链接的路径，
+        // CacheSafety 拒绝含符号链接分量的目录——先规范化。
+        ScopedCacheDir scopedCache(QFileInfo(cacheDir.path()).canonicalFilePath());
+        QVERIFY2(scopedCache.activated(), qPrintable(QStringLiteral("测试缓存目录被拒: %1").arg(scopedCache.rejectReason())));
+        scopedCache.clearTestCache();
 
         const QByteArray wrlData = QByteArrayLiteral(
             "#VRML V2.0 utf8\n"
@@ -1083,7 +1134,6 @@ private slots:
         QCOMPARE(components.at(1).name, QStringLiteral("R0603_C_DUP2"));
         QCOMPARE(components.at(2).name, QStringLiteral("R0603_C_DUP3"));
 
-        cache->setCacheDir(previousCacheDir);
     }
 
     // 验证多个符号可以合并写入同一个符号库。
