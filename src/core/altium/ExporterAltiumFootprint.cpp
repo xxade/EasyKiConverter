@@ -16,36 +16,38 @@
 #include <algorithm>
 #include <cmath>
 
-/**
- * @brief 规范化 STEP 头部（ISO-10303-21 HEADER 段）。
- * @details EasyEDA（SwSTEP/SolidWorks）导出的 STEP 声明 implementation_level '1' 与裸
- *          schema 'AUTOMOTIVE_DESIGN'（即 AP203），但数据段包含 AP214 实体；Altium 打开
- *          库时按声明校验并拒绝嵌入模型（显示占位盒）。OCCT/KiCad 输出使用
- *          implementation_level '2;1' 与完整 AP214 标识符，Altium 正常渲染。此处把头部
- *          改写为与 OCCT 一致的形式。
- * @param step STEP 原始字节。
- * @return 规范化后的 STEP 字节；头部不含可改字段时原样返回。
- */
-static QByteArray normalizeStepHeader(const QByteArray& step) {
-    QByteArray result = step;
-    // implementation_level：'1' → '2;1'。
-    static const QRegularExpression descRe(QStringLiteral("FILE_DESCRIPTION\\s*\\(\\s*\\([^)]*\\)\\s*,\\s*'([^']*)'\\s*\\)"));
-    auto descIt = descRe.match(QString::fromLatin1(result));
-    if (descIt.hasMatch() && descIt.captured(1) == QStringLiteral("1")) {
-        result.replace(descIt.capturedStart(), descIt.capturedLength(),
-                       QStringLiteral("FILE_DESCRIPTION(\n/* description */ ('model'),\n/* implementation_level */ '2;1');").toUtf8());
-    }
-    // FILE_SCHEMA：裸 'AUTOMOTIVE_DESIGN' → 完整 AP214 标识符。
-    static const QRegularExpression schemaRe(QStringLiteral("FILE_SCHEMA\\s*\\(\\s*\\(\\s*'([^']*)'\\s*\\)\\s*\\)"));
-    auto schemaIt = schemaRe.match(QString::fromLatin1(result));
-    if (schemaIt.hasMatch() && !schemaIt.captured(1).contains(QLatin1Char('{'))) {
-        result.replace(schemaIt.capturedStart(), schemaIt.capturedLength(),
-                       QStringLiteral("FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));").toUtf8());
-    }
-    return result;
-}
-
 namespace EasyKiConverter {
+
+/**
+ * @brief 规范化 STEP 头部（ISO-10303-21 HEADER 段）——见头文件说明。
+ */
+QByteArray ExporterAltiumFootprint::normalizeStepHeader(const QByteArray& step) {
+    const int dataStart = step.indexOf("DATA;");
+    if (dataStart < 0) {
+        return step;
+    }
+    QString header = QString::fromLatin1(step.left(dataStart));
+    const QByteArray tail = step.mid(dataStart);
+    // implementation_level：'1' → '2;1'，description 组原样保留。
+    static const QRegularExpression descRe(
+        QStringLiteral("FILE_DESCRIPTION\\s*\\(\\s*(\\([^)]*\\))\\s*,\\s*'([^']*)'\\s*\\)\\s*;?"));
+    auto descIt = descRe.match(header);
+    if (descIt.hasMatch() && descIt.captured(2) == QStringLiteral("1")) {
+        header.replace(descIt.capturedStart(), descIt.capturedLength(),
+                       QStringLiteral("FILE_DESCRIPTION(\n/* description */ %1,\n/* implementation_level */ '2;1');")
+                           .arg(descIt.captured(1)));
+    }
+    // FILE_SCHEMA：裸 'AUTOMOTIVE_DESIGN' → 完整 AP214 标识符（多元素 tuple 不动，
+    // 那些声明已自带规范信息）。
+    static const QRegularExpression schemaRe(
+        QStringLiteral("FILE_SCHEMA\\s*\\(\\s*\\(\\s*'([^']*)'\\s*\\)\\s*\\)\\s*;?"));
+    auto schemaIt = schemaRe.match(header);
+    if (schemaIt.hasMatch() && !schemaIt.captured(1).contains(QLatin1Char('{'))) {
+        header.replace(schemaIt.capturedStart(), schemaIt.capturedLength(),
+                       QStringLiteral("FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));"));
+    }
+    return header.toUtf8() + tail;
+}
 
 static bool stepVertexBounds(const QByteArray& step, double* minX, double* maxX, double* minY, double* maxY,
                              double* minZ, double* maxZ, double* legCenterX = nullptr, double* legCenterY = nullptr);

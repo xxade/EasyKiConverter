@@ -5214,6 +5214,50 @@ private slots:
     }
 
     /**
+     * @brief normalizeStepHeader：EasyEDA 头（level '1' + 裸 AP203 schema）改写后
+     *        每条语句恰好一个终止 `;`（旧版正则不含 `;` 而替换串自带，产出
+     *        ISO-10303-21 非法的 `;;`——已验收库里每个模型都带着它），
+     *        description 原组保留（旧版硬写 ('model') 销毁作者元数据），
+     *        改写只发生在首个 DATA; 之前——数据段同名字符串原样。
+     */
+    void altiumStepHeaderNormalization() {
+        const QByteArray easyda = QByteArrayLiteral(
+            "ISO-10303-21;\n"
+            "HEADER;\n"
+            "FILE_DESCRIPTION(('ORIGIN: SW 2020',''), '1');\n"
+            "FILE_NAME('part.step','2026-01-01',( 'A' ),(' '),'SwSTEP',' ','');\n"
+            "FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\n"
+            "ENDSEC;\n"
+            "DATA;\n"
+            "#1=PRODUCT('','','X',( 'FILE_DESCRIPTION(decoy,1)' ));\n"
+            "ENDSEC;\n"
+            "END-ISO-10303-21;\n");
+        const QByteArray out = ExporterAltiumFootprint::normalizeStepHeader(easyda);
+        // 改写生效。
+        QVERIFY(out.contains("'2;1'"));
+        QVERIFY(out.contains("AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }"));
+        // 终止符恰好一个：不允许出现 `;;`。
+        QVERIFY2(!out.contains(");;"), out.left(400).constData());
+        // description 原组保留，不再是固定 'model'。
+        QVERIFY(out.contains("ORIGIN: SW 2020"));
+        QVERIFY(!out.contains("/* description */ ('model')"));
+        // 数据段诱饵原样。
+        QVERIFY(out.contains("decoy"));
+        // 幂等：再跑一次不变（level 已不是 '1'，schema 已带 '{'）。
+        QCOMPARE(ExporterAltiumFootprint::normalizeStepHeader(out), out);
+        // 无 DATA 边界（桩/畸形文件）原样返回。
+        const QByteArray stub = QByteArrayLiteral("ISO-10303-21;");
+        QCOMPARE(ExporterAltiumFootprint::normalizeStepHeader(stub), stub);
+        // 已是 OCCT 形式（含无终止符变体）不动：level '2;1' + 完整 schema。
+        const QByteArray occt = QByteArrayLiteral(
+            "ISO-10303-21;\nHEADER;\n"
+            "FILE_DESCRIPTION(('x'),'2;1')\n"
+            "FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'))\n"
+            "ENDSEC;\nDATA;\nENDSEC;\nEND-ISO-10303-21;\n");
+        QCOMPARE(ExporterAltiumFootprint::normalizeStepHeader(occt), occt);
+    }
+
+    /**
      * @brief 不完整来源顺序回退到默认写出，避免丢失图元。
      */
     void incompleteGraphicOrderFallsBackWithoutDroppingGraphics() {
