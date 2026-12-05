@@ -152,6 +152,13 @@ struct AltiumXYAlign {
 class AltiumStepSeating final {
 public:
     /**
+     * @brief 诊断日志开关：环境变量 EKC_SEAT_DEBUG 存在即开启（一次性读取）。
+     * @details 开启后 seating/对位输出逐切片明细（[frag]/[leg]/[slice]/[holes]/
+     *          [smdchk]/[seating]/[xy]）；[warn] 行不受此开关控制，始终输出。
+     */
+    static bool debugEnabled();
+
+    /**
      * @brief 解析 STEP 文本中的网格顶点（VERTEX_POINT → CARTESIAN_POINT）。
      * @param stepData STEP 文件内容。
      * @return 顶点列表；超出 outlierLimit 的占位点被忽略。

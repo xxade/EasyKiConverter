@@ -9,7 +9,6 @@
 
 #include <QFile>
 #include <QFileInfo>
-#include <cstdio>
 #include <QDebug>
 #include <QHash>
 #include <QRegularExpression>
@@ -864,7 +863,7 @@ void ExporterAltiumFootprint::generateComponentBody(AltiumPcbComponent& componen
             const AltiumModelFrame frame = AltiumStepSeating::modelFrame(model.rotX, model.rotY, model.rotZ);
             const auto buildHoles = [&]() {
                 std::vector<AltiumSeatingHole> holes;
-                const bool holeDebug = std::getenv("EKC_SEAT_DEBUG") != nullptr;
+                const bool holeDebug = AltiumStepSeating::debugEnabled();
                 for (const auto& pad : component.pads) {
                     if (pad.holeSize > AltiumCoord::mmToRaw(0.2)) {
                         AltiumSeatingHole hole;
@@ -885,10 +884,9 @@ void ExporterAltiumFootprint::generateComponentBody(AltiumPcbComponent& componen
                             hole.rotationDeg = frame.angleToStep(-(pad.holeRotation + pad.rotation));
                         }
                         if (holeDebug) {
-                            fprintf(stderr, "[holes] %s hole x=%.2f y=%.2f r=%.2f shape=%d slotHalf=%.2f rot=%.1f\n",
-                                    component.name.toLatin1().constData(), hole.center.x(), hole.center.y(),
-                                    hole.radius, static_cast<int>(hole.shape), hole.segmentHalfLength,
-                                    hole.rotationDeg);
+                            qWarning().noquote() << QString::asprintf("[holes] %s hole x=%.2f y=%.2f r=%.2f shape=%d slotHalf=%.2f rot=%.1f",
+                                component.name.toLatin1().constData(), hole.center.x(), hole.center.y(),
+                                hole.radius, static_cast<int>(hole.shape), hole.segmentHalfLength, hole.rotationDeg);
                         }
                         holes.push_back(hole);
                     }
@@ -904,12 +902,12 @@ void ExporterAltiumFootprint::generateComponentBody(AltiumPcbComponent& componen
             // 也不猜几何。
             if (!frame.exact || frame.mirrored) {
                 if (hasThroughHolePad) {
-                    fprintf(stderr, "[warn] %s XY: model frame unusable for planar checks "
-                                    "(ROTX=%.0f ROTY=%.0f%s); leg-to-hole alignment and "
-                                    "hole-passability seating do not apply, "
-                                    "bbox-bottom lift fallback\n",
-                            component.name.toLatin1().constData(), model.rotX, model.rotY,
-                            frame.mirrored ? ", flipped about X/Y" : ", tilted");
+                    qWarning().noquote() << QString::asprintf(
+                        "[warn] %s XY: model frame unusable for planar checks (ROTX=%.0f ROTY=%.0f%s); "
+                        "leg-to-hole alignment and hole-passability seating do not apply, "
+                        "bbox-bottom lift fallback",
+                        component.name.toLatin1().constData(), model.rotX, model.rotY,
+                        frame.mirrored ? ", flipped about X/Y" : ", tilted");
                 }
                 seatingHoles.clear();
             }
@@ -919,16 +917,19 @@ void ExporterAltiumFootprint::generateComponentBody(AltiumPcbComponent& componen
             // 据异常不移动；全部脚进孔的平移不受上限（authoring 错位可达 9.7mm）。
             if (hasThroughHolePad && !seatingHoles.empty()) {
                 const AltiumXYAlign xyAlign = AltiumStepSeating::computeXYDelta(stepVertices, seatingHoles);
-                fprintf(stderr, "[xy] %s legs=%zu/%zu holes=%zu/%zu\n",
-                        component.name.toLatin1().constData(), xyAlign.legsPlaced, xyAlign.legsTotal,
-                        xyAlign.holesFilled, xyAlign.holesTotal);
+                if (AltiumStepSeating::debugEnabled()) {
+                    qWarning().noquote() << QString::asprintf("[xy] %s legs=%zu/%zu holes=%zu/%zu",
+                                           component.name.toLatin1().constData(), xyAlign.legsPlaced,
+                                           xyAlign.legsTotal, xyAlign.holesFilled, xyAlign.holesTotal);
+                }
                 if (!xyAlign.warning.isEmpty()) {
-                    fprintf(stderr, "[warn] %s XY: %s\n",
-                            component.name.toLatin1().constData(), xyAlign.warning.toLatin1().constData());
+                    qWarning().noquote() << QString::asprintf("[warn] %s XY: %s", component.name.toLatin1().constData(),
+                                           xyAlign.warning.toLatin1().constData());
                 }
                 if (std::hypot(xyAlign.delta.x(), xyAlign.delta.y()) > 1e-6) {
-                    fprintf(stderr, "[xyadj] %s delta=(%.3f,%.3f)\n",
-                            component.name.toLatin1().constData(), xyAlign.delta.x(), xyAlign.delta.y());
+                    qWarning().noquote() << QString::asprintf("[xyadj] %s delta=(%.3f,%.3f)",
+                                           component.name.toLatin1().constData(),
+                                           xyAlign.delta.x(), xyAlign.delta.y());
                     // δ 在 STEP 坐标系里算出，平移作用在渲染平面：t += M·δ。
                     const QPointF deltaRender = frame.toRender(xyAlign.delta);
                     model.x += AltiumCoord::mmToRaw(deltaRender.x());
@@ -963,12 +964,12 @@ void ExporterAltiumFootprint::generateComponentBody(AltiumPcbComponent& componen
                 }
                 const AltiumSmdTerminalCheck smdCheck = AltiumStepSeating::checkSmdTerminals(
                     stepVertices, frame, QPointF(model.x, model.y) * (0.0254 / 10000.0), padRects);
-                if (std::getenv("EKC_SEAT_DEBUG") != nullptr) {
-                    fprintf(stderr, "[smdchk] %s band-skipped=%d touched=%zu/%zu best-alt ROTZ+%d->%zu "
-                                    "(variants=%d)\n",
-                            component.name.toLatin1().constData(), smdCheck.skipped ? 1 : 0,
-                            smdCheck.padsTouched, smdCheck.padsTotal, smdCheck.altDeg,
-                            smdCheck.altTouched, smdCheck.altVariants);
+                if (AltiumStepSeating::debugEnabled()) {
+                    qWarning().noquote() << QString::asprintf(
+                        "[smdchk] %s band-skipped=%d touched=%zu/%zu best-alt ROTZ+%d->%zu (variants=%d)",
+                        component.name.toLatin1().constData(), smdCheck.skipped ? 1 : 0,
+                        smdCheck.padsTouched, smdCheck.padsTotal, smdCheck.altDeg,
+                        smdCheck.altTouched, smdCheck.altVariants);
                 }
                 // 开口条件与声称严格一致：存在 ΔROTZ 使【全部】焊盘被接触带触及，
                 // 而当前朝向没有全触及——“换一个朝向就全盘对上”是可证伪的陈述。
@@ -979,17 +980,19 @@ void ExporterAltiumFootprint::generateComponentBody(AltiumPcbComponent& componen
                 if (!smdCheck.skipped && smdCheck.padsTotal > 0 && smdCheck.padsTouched < smdCheck.padsTotal
                     && smdCheck.altDeg != 0 && smdCheck.altTouched == smdCheck.padsTotal) {
                     if (smdCheck.altVariants == 1) {
-                        fprintf(stderr, "[warn] %s SMD terminals: %zu/%zu pads touched; ROTZ+%d would "
-                                        "touch %zu/%zu (stored model orientation does not match pads)\n",
-                                component.name.toLatin1().constData(), smdCheck.padsTouched,
-                                smdCheck.padsTotal, smdCheck.altDeg, smdCheck.altTouched,
-                                smdCheck.padsTotal);
+                        qWarning().noquote() << QString::asprintf(
+                            "[warn] %s SMD terminals: %zu/%zu pads touched; ROTZ+%d would touch %zu/%zu "
+                            "(stored model orientation does not match pads)",
+                            component.name.toLatin1().constData(), smdCheck.padsTouched,
+                            smdCheck.padsTotal, smdCheck.altDeg, smdCheck.altTouched,
+                            smdCheck.padsTotal);
                     } else {
-                        fprintf(stderr, "[warn] %s SMD terminals: %zu/%zu pads touched; ROTZ+%d and %d "
-                                        "other orientations tie at %zu/%zu - ambiguous, not moved\n",
-                                component.name.toLatin1().constData(), smdCheck.padsTouched,
-                                smdCheck.padsTotal, smdCheck.altDeg, smdCheck.altVariants - 1,
-                                smdCheck.altTouched, smdCheck.padsTotal);
+                        qWarning().noquote() << QString::asprintf(
+                            "[warn] %s SMD terminals: %zu/%zu pads touched; ROTZ+%d and %d other "
+                            "orientations tie at %zu/%zu - ambiguous, not moved",
+                            component.name.toLatin1().constData(), smdCheck.padsTouched,
+                            smdCheck.padsTotal, smdCheck.altDeg, smdCheck.altVariants - 1,
+                            smdCheck.altTouched, smdCheck.padsTotal);
                     }
                 }
             }
@@ -1013,13 +1016,14 @@ void ExporterAltiumFootprint::generateComponentBody(AltiumPcbComponent& componen
             // 通过）时回退包围盒底面贴板。SMD 保持包围盒底面贴板的抬升规则。
             double lift = hasThroughHolePad && seatingResult.valid ? -seatingResult.seat : -bottom;
             if (hasThroughHolePad) {
-                if (std::getenv("EKC_SEAT_DEBUG") != nullptr) {
-                    fprintf(stderr, "[seating] %s seat=%.3f(valid=%d) lift=%.3f\n",
-                            component.name.toLatin1().constData(), seatingResult.seat, seatingResult.valid ? 1 : 0, lift);
+                if (AltiumStepSeating::debugEnabled()) {
+                    qWarning().noquote() << QString::asprintf("[seating] %s seat=%.3f(valid=%d) lift=%.3f",
+                                   component.name.toLatin1().constData(), seatingResult.seat,
+                                   seatingResult.valid ? 1 : 0, lift);
                 }
                 if (!seatingResult.valid) {
-                    fprintf(stderr, "[warn] %s seating: no first-touch slice resolved; fell back to bbox-bottom lift\n",
-                            component.name.toLatin1().constData());
+                    qWarning().noquote() << QString::asprintf("[warn] %s seating: no first-touch slice resolved; fell back to bbox-bottom lift",
+                                       component.name.toLatin1().constData());
                 }
             }
             body.model3dDzRaw = AltiumCoord::mmToRaw(lift);

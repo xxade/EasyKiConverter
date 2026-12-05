@@ -1,17 +1,22 @@
 #include "AltiumStepSeating.h"
 
+#include <QDebug>
 #include <QRegularExpression>
 #include <QStringList>
 
 #include <algorithm>
 #include <cmath>
-#include <cstdio>
 #include <cstdlib>
 #include <functional>
 #include <limits>
 #include <map>
 
 namespace EasyKiConverter {
+
+bool AltiumStepSeating::debugEnabled() {
+    static const bool enabled = std::getenv("EKC_SEAT_DEBUG") != nullptr;
+    return enabled;
+}
 
 QPointF AltiumModelFrame::toRender(const QPointF& point) const {
     return QPointF(a * point.x() + b * point.y(), c * point.x() + d * point.y());
@@ -576,8 +581,8 @@ std::vector<Leg> collectLegs(const std::map<double, std::map<std::size_t, std::v
                 const QPointF centroid = hullCentroid(hull);
                 fragments.push_back({centroid, halfLength, halfLength, slice.first});
                 if (debug) {
-                    fprintf(stderr, "[frag] c=(%.2f,%.2f) r=%.2f in=%.2f area=%.2f (chord)\n",
-                            centroid.x(), centroid.y(), halfLength, halfLength, 0.0);
+                    qWarning().noquote() << QString::asprintf("[frag] c=(%.2f,%.2f) r=%.2f in=%.2f area=%.2f (chord)",
+                                                              centroid.x(), centroid.y(), halfLength, halfLength, 0.0);
                 }
                 continue;
             }
@@ -609,8 +614,8 @@ std::vector<Leg> collectLegs(const std::map<double, std::map<std::size_t, std::v
             }
             fragments.push_back({centroid, hullRadius, inradius, slice.first});
             if (debug) {
-                fprintf(stderr, "[frag] c=(%.2f,%.2f) r=%.2f in=%.2f area=%.2f\n",
-                        centroid.x(), centroid.y(), hullRadius, inradius, hullArea);
+                qWarning().noquote() << QString::asprintf("[frag] c=(%.2f,%.2f) r=%.2f in=%.2f area=%.2f", centroid.x(), centroid.y(), hullRadius, inradius, hullArea)
+;
             }
         }
     }
@@ -669,8 +674,7 @@ std::vector<Leg> collectLegs(const std::map<double, std::map<std::size_t, std::v
             spread = std::max(spread, distance(fragmentCentroid, centroid));
         }
         if (debug) {
-            fprintf(stderr, "[leg] c=(%.2f,%.2f) n=%zu spread=%.2f r=%.2f in=%.2f z=%.2f\n",
-                    centroid.x(), centroid.y(), column.centroids.size(), spread, column.repHullRadius,
+            qWarning().noquote() << QString::asprintf("[leg] c=(%.2f,%.2f) n=%zu spread=%.2f r=%.2f in=%.2f z=%.2f", centroid.x(), centroid.y(), column.centroids.size(), spread, column.repHullRadius,
                     column.repInradius, column.repZ);
         }
         if (spread > 0.45) {
@@ -687,7 +691,7 @@ AltiumSeatingResult AltiumStepSeating::computeSeat(const std::vector<AltiumStepP
     if (points.empty() || holes.empty()) {
         return result;
     }
-    const bool passabilityDebug = std::getenv("EKC_SEAT_DEBUG") != nullptr;
+    const bool passabilityDebug = debugEnabled();
 
     // 通道连接阈值（见 channelThreshold）。不设孔径上限——宽轮廓（本体底缘环、
     // 矩形本体）的网格弦需保持连通，其凸包才能超出孔空腔判为触板；稀疏孤立
@@ -923,21 +927,25 @@ AltiumSeatingResult AltiumStepSeating::computeSeat(const std::vector<AltiumStepP
             }
 
             if (passabilityDebug) {
+                // axisDist — та же величина, по которой решают atHole/overlapsHole/
+                // 卡扣容差（holeAxisDistance）。打印到孔心的距离会让日志在槽孔上
+                // 与判定结论互相矛盾。
                 double axisDist = std::numeric_limits<double>::max();
                 for (const AltiumSeatingHole& hole : holes) {
-                    axisDist = std::min(axisDist, distance(componentCentroid, hole.center));
+                    axisDist = std::min(axisDist, holeAxisDistance(componentCentroid, hole));
                 }
-                fprintf(stderr, "[slice] z=%.3f comp n=%zu cx=%.2f cy=%.2f axisDist=%.2f %s",
-                        slice.first, component.second.size(), componentCentroid.x(), componentCentroid.y(),
-                        axisDist, fits ? "pass" : (thinBelowPlane ? "ignore" : "fail"));
+                QString line = QString::asprintf("[slice] z=%.3f comp n=%zu cx=%.2f cy=%.2f axisDist=%.2f %s",
+                                                 slice.first, component.second.size(), componentCentroid.x(),
+                                                 componentCentroid.y(), axisDist,
+                                                 fits ? "pass" : (thinBelowPlane ? "ignore" : "fail"));
                 if (column != nullptr) {
-                    fprintf(stderr, " col(colc=(%.2f,%.2f) ext=%.2f z=%.2f..%.2f solid=%d onLeg=%d atHole=%d ovlp=%d)",
-                            column->centroid.x(), column->centroid.y(), column->maxZ - column->minZ,
-                            column->minZ, column->maxZ,
-                            column->solid ? 1 : 0, column->onLeg ? 1 : 0, column->atHole ? 1 : 0,
-                            column->overlapsHole ? 1 : 0);
+                    line += QString::asprintf(" col(colc=(%.2f,%.2f) ext=%.2f z=%.2f..%.2f solid=%d onLeg=%d atHole=%d ovlp=%d)",
+                                              column->centroid.x(), column->centroid.y(), column->maxZ - column->minZ,
+                                              column->minZ, column->maxZ,
+                                              column->solid ? 1 : 0, column->onLeg ? 1 : 0, column->atHole ? 1 : 0,
+                                              column->overlapsHole ? 1 : 0);
                 }
-                fprintf(stderr, "\n");
+                qWarning().noquote() << line;
             }
             if (!fits && !thinBelowPlane) {
                 passes = false;
@@ -963,9 +971,9 @@ AltiumSeatingResult AltiumStepSeating::computeSeat(const std::vector<AltiumStepP
                 passes = false;
                 blocker = nullptr;  // 联合判据：没有单一触发碎片。
                 if (passabilityDebug) {
-                    fprintf(stderr, "[slice] z=%.3f body sliver aggregate area=%.2f > %.1fx hole cavity "
-                            "%.2f -> fail\n",
-                            slice.first, area, 3.0, largestHoleCavityArea);
+                    qWarning().noquote() << QString::asprintf(
+                        "[slice] z=%.3f body sliver aggregate area=%.2f > %.1fx hole cavity %.2f -> fail",
+                        slice.first, area, 3.0, largestHoleCavityArea);
                 }
             }
         }
@@ -1458,7 +1466,7 @@ AltiumXYAlign AltiumStepSeating::computeXYDelta(const std::vector<AltiumStepPoin
                                           holes.size());
         return align;
     }
-    const bool debug = std::getenv("EKC_SEAT_DEBUG") != nullptr;
+    const bool debug = debugEnabled();
     const auto slices = sliceComponents(points, channelThreshold(holes));
     double maxHoleRadius = 0.0;
     for (const AltiumSeatingHole& hole : holes) {
