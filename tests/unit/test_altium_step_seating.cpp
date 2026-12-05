@@ -1152,6 +1152,35 @@ private slots:
         QVERIFY(qAbs(result.seat - (-2.5)) < 1e-6);
     }
 
+    void testComputeSeat_aggregateCavityUsesSlotArea() {
+        // 联合判据的空腔基准按孔的真实形状算：Ø0.9×2.6 的槽（胶囊 2.17mm²）不是
+        // 它内切圆的 πr²=0.64mm²。三片稀疏本体角悬在槽轮廓外（各自“居中装得进槽”、
+        // 跨两层有竖向延伸、离最近脚柱——含本体环那根——1.9mm 的张脚圈之外），
+        // 同层联合足迹 ≈4.8mm²：
+        //  · 按圆面积 3×0.64=1.91 < 4.8 → 误判本体底缘，坐面停在 −1.2，元件悬空；
+        //  · 按胶囊面积 3×2.17=6.5 > 4.8 → 放行，坐面落更浅的稠密本体环 −0.5。
+        std::vector<AltiumStepPoint> points;
+        appendLeg(points, 0.0, 0.0, 0.3, -3.0, -0.6);   // 穿槽细脚（通过）
+        for (const double z : {-1.2, -0.9}) {           // 两层 → 柱有竖向延伸
+            points.push_back({1.92, 0.0, z});           // 槽轴向外的本体角（薄三角，非实心）
+            points.push_back({2.28, 0.0, z});
+            points.push_back({2.1, 0.06, z});
+            points.push_back({-1.92, 0.0, z});
+            points.push_back({-2.28, 0.0, z});
+            points.push_back({-2.1, 0.06, z});
+            points.push_back({-0.17, 2.0, z});          // 槽侧向的本体角
+            points.push_back({0.17, 2.0, z});
+            points.push_back({0.0, 2.1, z});
+        }
+        for (double z = -0.5; z <= -0.4; z += 0.1) {
+            appendLeg(points, 0.0, 0.0, 0.8, z, z, 16);  // 稠密本体环（更浅的真碰撞）
+        }
+        const auto holes = std::vector<AltiumSeatingHole>{slotHole(0.0, 0.0, 0.45, 0.85, 0.0)};
+        const auto result = AltiumStepSeating::computeSeat(points, holes);
+        QVERIFY(result.valid);
+        QVERIFY(qAbs(result.seat - (-0.5)) < 1e-6);
+    }
+
     void testComputeXYDelta_slotAxisIsFreeDirection() {
         // 槽孔（水平轴，Ø0.6×2.6）：脚贴在槽内任何位置都算对中——沿槽轴的偏移
         // 残差为 0（不触发平移、也不算错位），垂直槽轴的偏移才是错位。

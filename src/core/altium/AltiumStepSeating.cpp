@@ -344,6 +344,31 @@ bool AltiumStepSeating::pointInHole(const QPointF& point, const AltiumSeatingHol
     return false;
 }
 
+namespace {
+
+/**
+ * @brief 孔空腔面积（平方毫米）：圆 πr²；方 (2r)²；槽（胶囊）πr² + 4rL。
+ * @details 联合判据拿本体底缘碎片的足迹与它比较——按圆面积近似槽/方孔会把
+ *          真实空腔低估最多数倍（Ø0.9×2.6 的槽：πr²=0.64 vs 胶囊 2.17mm²，
+ *          3.4×），于是“其实装得进孔”的稀疏碎片被判成本体底缘，元件悬空
+ *          不贴板。判定穿不穿得过的其它环节（pointInHole/holeAxisDistance）
+ *          本来就按胶囊/方形容许，这里补齐面积口径。
+ */
+double holeCavityArea(const AltiumSeatingHole& hole) {
+    switch (hole.shape) {
+        case AltiumSeatingHole::Shape::Slot:
+            return M_PI * hole.radius * hole.radius
+                + 4.0 * hole.radius * hole.segmentHalfLength;
+        case AltiumSeatingHole::Shape::Square:
+            return 4.0 * hole.radius * hole.radius;
+        case AltiumSeatingHole::Shape::Circle:
+            return M_PI * hole.radius * hole.radius;
+    }
+    return M_PI * hole.radius * hole.radius;
+}
+
+}  // namespace
+
 
 /**
  * @brief 判定切片 outline 能否按原始坐标通过孔（刚体孔通行判定，不重定位）。
@@ -673,7 +698,8 @@ AltiumSeatingResult AltiumStepSeating::computeSeat(const std::vector<AltiumStepP
     double largestHoleCavityArea = 0.0;
     for (const AltiumSeatingHole& hole : holes) {
         maxHoleRadius = std::max(maxHoleRadius, hole.radius);
-        largestHoleCavityArea = std::max(largestHoleCavityArea, M_PI * hole.radius * hole.radius);
+        // 空腔面积按真实形状（槽=胶囊、方=(2r)²），见 holeCavityArea。
+        largestHoleCavityArea = std::max(largestHoleCavityArea, holeCavityArea(hole));
     }
     const std::vector<Leg> legs = collectLegs(slices, maxHoleRadius, true, false);
 
