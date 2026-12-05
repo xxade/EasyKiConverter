@@ -20,7 +20,8 @@ QPointF AltiumModelFrame::toRender(const QPointF& point) const {
 QPointF AltiumModelFrame::toStep(const QPointF& point) const {
     const double det = a * d - b * c;
     if (std::abs(det) < 1e-12) {
-        return point;  // 退化投影（模型倾斜到侧面）：不做臆测的反向映射。
+        return point;  // 秩亏（绕 X 或 Y 转 ±90°）：反向映射不存在。这里只做防御，
+                       // 返回的是渲染坐标；调用方必须先查 exact 再走平面判定。
     }
     return QPointF((d * point.x() - b * point.y()) / det, (-c * point.x() + a * point.y()) / det);
 }
@@ -48,6 +49,13 @@ AltiumModelFrame AltiumStepSeating::modelFrame(double rotXDeg, double rotYDeg, d
     frame.c = sinZ * cosY;
     frame.d = sinZ * sinY * sinX + cosZ * cosX;
     frame.mirrored = frame.a * frame.d - frame.b * frame.c < 0.0;
+    // 完整投影是 M·(x,y) + z·(R02,R12)，其中 R02 = cosZ·sinY·cosX + sinZ·sinX、
+    // R12 = sinZ·sinY·cosX − cosZ·sinX。两项同时为零 ⟺ sinX = sinY = 0，即
+    // rotX/rotY 都是 180° 的整数倍；此时 det = cosX·cosY = ±1，块非奇异，2×2
+    // 单独就是精确投影。容差按角度舍入取 1e-6（≈0.00006°），真实倾斜（哪怕 1°）
+    // 都会落进 exact=false。
+    constexpr double tiltEpsilon = 1e-6;
+    frame.exact = std::abs(sinX) <= tiltEpsilon && std::abs(sinY) <= tiltEpsilon;
     return frame;
 }
 

@@ -886,14 +886,18 @@ void ExporterAltiumFootprint::generateComponentBody(AltiumPcbComponent& componen
             if (mountDrill > 0.0) {
                 seatingHoles = buildHoles();
             }
-            // 绕 X/Y 轴 180° 的模型 Z 被翻转：板下（Z<0）语义失效，脚柱识别与下降
-            // 首触都不适用——如实告警并回退包围盒底面贴板，不猜几何。
-            if (frame.mirrored) {
+            // 平面判定（脚柱识别、下降首触、XY 对位）要求 2×2 投影块完整表达
+            // 渲染映射，即 exact=true；mirrored（绕 X/Y 180°）还会翻转 Z。任一
+            // 条件不满足，比较就发生在错误的坐标系里——宁可回退包围盒底面贴板，
+            // 也不猜几何。
+            if (!frame.exact || frame.mirrored) {
                 if (hasThroughHolePad) {
-                    fprintf(stderr, "[warn] %s XY: model is flipped about X/Y (ROTX=%.0f ROTY=%.0f); "
-                                    "leg-to-hole alignment and hole-passability seating do not apply, "
+                    fprintf(stderr, "[warn] %s XY: model frame unusable for planar checks "
+                                    "(ROTX=%.0f ROTY=%.0f%s); leg-to-hole alignment and "
+                                    "hole-passability seating do not apply, "
                                     "bbox-bottom lift fallback\n",
-                            component.name.toLatin1().constData(), model.rotX, model.rotY);
+                            component.name.toLatin1().constData(), model.rotX, model.rotY,
+                            frame.mirrored ? ", flipped about X/Y" : ", tilted");
                 }
                 seatingHoles.clear();
             }
@@ -924,8 +928,11 @@ void ExporterAltiumFootprint::generateComponentBody(AltiumPcbComponent& componen
             // “换一个轴向就全对上了”才告警——那是可证伪的陈述（存储的 ROTZ 与
             // 焊盘图案不符：当前朝向全部端子一个盘都不沾，而某个 ΔROTZ 全沾）；
             // 各朝向都对不上的情况沉默，理由见 checkSmdTerminals 文档。
-            // 是否据此改放置交由人工目检确认，这里不猜。
-            if (!hasThroughHolePad) {
+            // 是否据此改放置交由人工目检确认，这里不猜。接触带按 STEP z 取、
+            // ΔROTZ 作用在 STEP 平面——两者都要求 2×2 投影块完整（exact）且手性
+            // 未反转（mirrored 时镜像使报告的 ROTZ± 符号相反）。框架不合格时
+            // 整段跳过：宁可不报，也不报错朝向。
+            if (!hasThroughHolePad && frame.exact && !frame.mirrored) {
                 std::vector<AltiumSmdPadRect> padRects;
                 padRects.reserve(static_cast<std::size_t>(component.pads.size()));
                 for (const auto& pad : component.pads) {

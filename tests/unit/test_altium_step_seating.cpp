@@ -462,6 +462,27 @@ private slots:
         QVERIFY(qAbs(ident.angleToStep(37.0) - 37.0) < 1e-6);
     }
 
+    void testModelFrame_exactFlag() {
+        // exact ⟺ rotX/rotY 都是 180° 的整数倍（任意 rotZ）。
+        QVERIFY(AltiumStepSeating::modelFrame(0.0, 0.0, 0.0).exact);
+        QVERIFY(AltiumStepSeating::modelFrame(0.0, 0.0, 270.0).exact);
+        QVERIFY(AltiumStepSeating::modelFrame(180.0, 0.0, 90.0).exact);
+        QVERIFY(AltiumStepSeating::modelFrame(-180.0, 180.0, 45.0).exact);
+        // ±90° 绕 X/Y：2×2 块秩亏（det = cosX·cosY = 0）——平面判定不适用。
+        const AltiumModelFrame x90 = AltiumStepSeating::modelFrame(90.0, 0.0, 0.0);
+        QVERIFY(!x90.exact);
+        QVERIFY(!x90.mirrored);  //秩亏不是反射：旧代码只盯 mirrored 会放它过关
+        // 秩亏时 toStep 退化为原样返回（防御路径），这正是必须查 exact 的原因。
+        const QPointF degenerate = x90.toStep(QPointF(3.0, 4.0));
+        QVERIFY(qAbs(degenerate.x() - 3.0) < 1e-9 && qAbs(degenerate.y() - 4.0) < 1e-9);
+        const AltiumModelFrame y270 = AltiumStepSeating::modelFrame(0.0, 270.0, 90.0);
+        QVERIFY(!y270.exact);
+        // 倾斜：被 2×2 块丢弃的 z 项给孔坐标带来 高度×sin(倾角) 的误差。
+        QVERIFY(!AltiumStepSeating::modelFrame(30.0, 0.0, 0.0).exact);
+        QVERIFY(!AltiumStepSeating::modelFrame(0.0, 1.0, 0.0).exact);   // 1° 也不放行
+        QVERIFY(AltiumStepSeating::modelFrame(1e-8, 0.0, 0.0).exact);   // 舍入噪声放行
+    }
+
     void testComputeXYDelta_rotatedModelNeedsHoleBackProjection() {
         // LED-ARRAY 实测场景：模型绕 Z 转 270°（EasyEDA authoring），脚在 STEP
         // 坐标系里是 (±1.27, 1.83/4.37)，孔在渲染坐标系里是 (1.83/4.37, ±1.27)。

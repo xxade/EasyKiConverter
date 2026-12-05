@@ -23,9 +23,17 @@ struct AltiumStepPoint {
  * @details 孔、脚、网格中心都只在各自的平面里比较；把封装焊盘坐标投回 STEP
  *          坐标系必须用 M⁻¹，否则绕 Z 轴旋转过的模型（EasyEDA 常配 90/270）
  *          的脚图案会与孔图案正交——脚看起来“在孔里”只是方形图案的巧合。
- *          ROTX/ROTY=180 使 M 成为反射（mirrored=true）：手性反转，XY 投影仍
- *          正确，但 Z 被翻转，下降首触的“板下”语义不再适用（调用方须改用
- *          包围盒底面规则）。
+ *          完整投影是 渲染 = M·(x,y) + z·(R02,R12)，其中
+ *          R02 = cosZ·sinY·cosX + sinZ·sinX，R12 = sinZ·sinY·cosX − cosZ·sinX。
+ *          2×2 块单独成立当且仅当 R02 = R12 = 0，即 sinX = sinY = 0（rotX/rotY
+ *          都是 180° 的整数倍）——此时 det = cosX·cosY = ±1，块同时非奇异。
+ *          其余情形按 exact=false 上报，调用方必须放弃平面判定：
+ *          · mirrored（rotX/rotY=180）：M 成为反射，手性反转，XY 投影仍正确，
+ *            但 Z 被翻转，下降首触的“板下”语义不再适用；
+ *          · 倾斜（|sinX| 或 |sinY| > 0）：被丢弃的 z 项给孔坐标带来最多
+ *            模型高度 × sin(倾角) 的误差；
+ *          · 绕 X/Y 转 ±90°：det = cosX·cosY = 0，块秩亏，toStep 只能原样
+ *            返回渲染坐标，于是孔图案（渲染系）与脚图案（STEP 系）被拿去比较。
  */
 struct AltiumModelFrame {
     double a = 1.0;  ///< M[0][0]。
@@ -33,6 +41,8 @@ struct AltiumModelFrame {
     double c = 0.0;  ///< M[1][0]。
     double d = 1.0;  ///< M[1][1]。
     bool mirrored = false;  ///< det(M) < 0（绕 X 或 Y 轴 180° 翻转所致）。
+    bool exact = true;  ///< 2×2 块完整表达投影（rotX/rotY 均为 180° 整数倍）；
+                        ///< false 时平面比较（seating、XY 对位、端子自检）不适用。
 
     QPointF toRender(const QPointF& point) const;    ///< STEP 坐标 → 渲染平面坐标。
     QPointF toStep(const QPointF& point) const;      ///< 渲染平面坐标 → STEP 坐标。
@@ -153,8 +163,9 @@ public:
      * @param rotXDeg 绕 X 轴旋转角（度）。
      * @param rotYDeg 绕 Y 轴旋转角（度）。
      * @param rotZDeg 绕 Z 轴旋转角（度）。
-     * @return 三轴旋转矩阵 R = Rz·Ry·Rx 的 2×2 左上块；仅当 rotX/rotY 是 180°
-     *         的整数倍时该块封闭（不含 Z 分量），其余角度按同一公式投影。
+     * @return 三轴旋转矩阵 R = Rz·Ry·Rx 的 2×2 左上块。仅当 rotX/rotY 都是 180°
+     *         的整数倍时该块完整表达投影（exact=true）；其余角度该块丢掉了 z
+     *         分量，exact=false，调用方须放弃平面判定而不是按同一公式使用它。
      */
     static AltiumModelFrame modelFrame(double rotXDeg, double rotYDeg, double rotZDeg);
 
