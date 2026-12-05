@@ -479,8 +479,8 @@ private slots:
         QString actual;
         for (const auto& record : records) {
             if (record.recordType != 1 && record.recordType != 2 && record.recordType != 4 && record.recordType != 5 &&
-                record.recordType != 6 && record.recordType != 11 && record.recordType != 12 &&
-                record.recordType != 14 && record.recordType != 30) {
+                record.recordType != 6 && record.recordType != 10 && record.recordType != 11 &&
+                record.recordType != 12 && record.recordType != 14 && record.recordType != 30) {
                 continue;
             }
             actual += QStringLiteral("record=%1|owner=%2|display=%3|index=%4")
